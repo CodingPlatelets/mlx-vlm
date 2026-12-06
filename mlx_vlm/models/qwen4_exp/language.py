@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -769,6 +769,17 @@ class Qwen4ExpRMSNorm(nn.Module):
         return _qwen4_rms_norm(self.group_size, self.eps)(x, self.weight)
 
 
+@lru_cache(maxsize=None)
+def _qwen4_rms_gate(use_sigmoid: bool, dtype: mx.Dtype):
+    @partial(mx.compile, shapeless=True)
+    def apply(normalized, gate):
+        gate = gate.astype(mx.float32)
+        gate = mx.sigmoid(gate) if use_sigmoid else nn.silu(gate)
+        return (normalized.astype(mx.float32) * gate).astype(dtype)
+
+    return apply
+
+
 class Qwen4ExpRMSNormGated(nn.Module):
     def __init__(self, dim: int, eps: float, activation: str):
         super().__init__()
@@ -777,14 +788,8 @@ class Qwen4ExpRMSNormGated(nn.Module):
         self.weight = mx.ones(dim)
 
     def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
-        dtype = x.dtype
-        y = mx.fast.rms_norm(x, self.weight, self.eps).astype(mx.float32)
-        gate = gate.astype(mx.float32)
-        if self.activation == "sigmoid":
-            gate = mx.sigmoid(gate)
-        else:
-            gate = nn.silu(gate)
-        return (y * gate).astype(dtype)
+        normalized = mx.fast.rms_norm(x, self.weight, self.eps)
+        return _qwen4_rms_gate(self.activation == "sigmoid", x.dtype)(normalized, gate)
 
 
 class Qwen4ExpGatedDeltaNet(Qwen3_5GatedDeltaNet):
@@ -1554,13 +1559,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
             branch = self.self_attn(
                 mixed, mask=mask, cache=cache, position_ids=position_ids
             )
-        injection = branch[..., None, :] * injection_weights[..., None]
-        hidden_states = hyper_input + injection.reshape(*hyper_input.shape)
+        hidden_states = _qwen4_inject(branch, hyper_input, injection_weights)
 
         mixed, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         branch = self.mlp(mixed)
-        injection = branch[..., None, :] * injection_weights[..., None]
-        return hyper_input + injection.reshape(*hyper_input.shape)
+        return _qwen4_inject(branch, hyper_input, injection_weights)
 
 
 def _create_qwen4_exp_attention_mask(h: mx.array, cache):

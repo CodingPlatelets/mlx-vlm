@@ -80,9 +80,12 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
         target = getattr(target_model, "language_model", target_model)
         args = getattr(target, "args", None)
         model_type = getattr(args, "model_type", "")
-        if not str(model_type).startswith("qwen4_exp"):
+        if not str(model_type).startswith("qwen4_exp") and model_type not in {
+            "qwen4_moe",
+            "qwen4_moe_text",
+        }:
             raise ValueError(
-                "Qwen4-Exp MTP requires a Qwen4-Exp target model, got "
+                "Qwen4 MTP requires a Qwen4-Exp or Qwen4-MoE target model, got "
                 f"model_type={model_type!r}."
             )
         if getattr(args, "hc_count", None) != self.args.hc_count:

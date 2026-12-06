@@ -1,5 +1,9 @@
+import json
+import os
 from copy import copy
 from dataclasses import dataclass
+from pathlib import Path
+from time import time_ns
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 import mlx.core as mx
@@ -657,6 +661,11 @@ class MTPBatch:
         )
         self.positioned = _sampler_supports_positioned_target(sampler)
         self.rope_deltas = rope_deltas
+        profile_path = os.environ.get("QWEN4_MTP_STEP_TRACE")
+        self._profile_path = Path(profile_path) if profile_path else None
+        self._profile_rows = (
+            [] if self._profile_path is not None and self._profile_path.is_file() else None
+        )
         _, positions = _mtp_cache_positions(cache, len(bonus))
         padding = _batch_cache_left_padding(cache)
         shared_kv = getattr(self.model, "shared_kv_from_cache", None)
@@ -786,6 +795,8 @@ class MTPBatch:
     def step(self, budgets, positions, thinking_budget_criteria=None):
         if not budgets or min(budgets) <= 0:
             raise ValueError("Only live requests with remaining tokens can decode")
+        profile_step = self._profile_rows is not None and len(positions) == 1 and positions[0] < 20
+        started_at = time_ns() if profile_step else 0
         ceiling = self.block_size
         if (
             len(self.rows) > 1
@@ -833,6 +844,7 @@ class MTPBatch:
                 ],
                 axis=1,
             )
+            verify_started_at = time_ns() if profile_step else 0
             verify = _mtp_verify_target(
                 self.model,
                 inputs,
@@ -841,6 +853,7 @@ class MTPBatch:
                 sample_target_tokens=self.greedy,
             )
             self.rows[0].rng.target_eval(verify.hidden, verify.target_tokens)
+            submitted_at = time_ns() if profile_step else 0
             uniform = _mtp_use_uniform_deferred_walk(
                 self.draft,
                 n_active=len(self.rows),
@@ -931,6 +944,25 @@ class MTPBatch:
         _record_speculative_round(
             self.draft, sum(accepted) / len(accepted), block_size - 1
         )
+        if profile_step:
+            last_token = positions[0] + len(tokens[0])
+            if last_token > 10:
+                self._profile_rows.append({
+                    "first_token": positions[0] + 1,
+                    "last_token": last_token,
+                    "started_unix_ns": started_at,
+                    "verified_unix_ns": verify_started_at,
+                    "submitted_unix_ns": submitted_at,
+                    "finished_unix_ns": time_ns(),
+                })
+            if last_token >= 20:
+                try:
+                    with self._profile_path.open("a") as stream:
+                        stream.writelines(json.dumps(row) + "\n" for row in self._profile_rows)
+                except OSError:
+                    # Optional performance capture never changes completion behavior.
+                    pass
+                self._profile_rows = None
         return tokens
 
 
