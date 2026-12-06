@@ -1,86 +1,154 @@
+from functools import lru_cache
+
 import mlx.core as mx
 
-_EXACT_SPECULATIVE_VERIFY_GEMV = (
-    mx.fast.metal_kernel(
-        name="exact_speculative_verify_gemv",
-        input_names=["x", "weight"],
-        output_names=["out"],
-        header="#include <metal_simdgroup>\nusing namespace metal;\n",
-        source=r"""
-        uint lane = thread_position_in_grid.x;
-        uint out_block = thread_position_in_grid.y;
-        uint row = thread_position_in_grid.z;
+# Match MLX GEMVKernel's four consecutive K elements per lane, SIMD shuffle
+# tree, and (for K >= 16 * O) ordered sum of eight SIMD groups. Native wide
+# GEMV has a different reduction tree. Verify rows can share the weight loads
+# without sharing any accumulator or changing the order of these operations.
+_DENSE_HEADER = r"""
+#include <metal_simdgroup>
+using namespace metal;
 
-        constexpr int TM = 4;
-        constexpr int TN = 4;
-        constexpr int SN = 32;
-        constexpr int blockN = SN * TN;
-
-        if (row >= R) {
-            return;
-        }
-
-        int out_row = int(out_block * TM);
-        if (out_row >= O) {
-            return;
-        }
-
-        const device T* in_vec = x + row * K;
-        const device T* mat = weight + out_row * K;
-
-        float result[TM] = {0.0f, 0.0f, 0.0f, 0.0f};
-        int col = int(lane * TN);
-        int n_iter = K / blockN;
-        int leftover = K - blockN * n_iter;
-
-        for (int iter = 0; iter < n_iter; ++iter) {
-            float v[TN];
-            for (int tn = 0; tn < TN; ++tn) {
-                v[tn] = static_cast<float>(in_vec[col + tn]);
+template <typename T, int K, int Rows, int TM, bool Tail>
+inline void verify_accumulate(
+    const device T* x, const device T* weight, int col, int active,
+    int outputs, thread float (&result)[Rows][TM]
+) {
+    constexpr int TN = 4;
+    float values[Rows][TN] = {};
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        #pragma unroll
+        for (int n = 0; n < TN; ++n) {
+            if (r < active && (!Tail || col + n < K)) {
+                values[r][n] = static_cast<float>(x[r * K + col + n]);
             }
-
-            for (int tm = 0; tm < TM; ++tm) {
-                for (int tn = 0; tn < TN; ++tn) {
-                    result[tm] +=
-                        static_cast<float>(mat[tm * K + col + tn]) * v[tn];
-                }
-            }
-
-            col += blockN;
         }
+    }
 
-        if (leftover > 0) {
-            float v[TN];
-            for (int tn = 0; tn < TN; ++tn) {
-                v[tn] =
-                    (col + tn < K) ? static_cast<float>(in_vec[col + tn]) : 0.0f;
+    #pragma unroll
+    for (int m = 0; m < TM; ++m) {
+        if (m < outputs) {
+            float weights[TN];
+            #pragma unroll
+            for (int n = 0; n < TN; ++n) {
+                weights[n] = (!Tail || col + n < K)
+                    ? static_cast<float>(weight[m * K + col + n]) : 0.0f;
             }
-
-            for (int tm = 0; tm < TM; ++tm) {
-                for (int tn = 0; tn < TN; ++tn) {
-                    T m =
-                        (col + tn < K) ? mat[tm * K + col + tn] : T(0);
-                    result[tm] += static_cast<float>(m) * v[tn];
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                #pragma unroll
+                for (int n = 0; n < TN; ++n) {
+                    result[r][m] += weights[n] * values[r][n];
                 }
             }
         }
+    }
+}
 
-        for (int tm = 0; tm < TM; ++tm) {
-            for (ushort sn = (SN / 2); sn >= 1; sn >>= 1) {
-                result[tm] += simd_shuffle_down(result[tm], sn);
+template <typename T, int K, int O, int R, int Rows, int Groups>
+inline void verify_project(
+    const device T* x, const device T* weight, device T* out,
+    uint block, uint row_block, uint simd_group, uint lane,
+    threadgroup float* partials
+) {
+    constexpr bool split_k = K >= 16 * O;
+    constexpr int TM = split_k || O < 4 ? 1 : 4;
+    constexpr int block_k = (split_k ? 8 : 1) * 32 * 4;
+    const int first_output = (split_k ? block : block * Groups + simd_group) * TM;
+    if (first_output >= O) {
+        return;
+    }
+    const int first_row = row_block * Rows;
+    const int active = R % Rows == 0 ? Rows : min(Rows, R - first_row);
+    const int outputs = O % TM == 0 ? TM : min(TM, O - first_output);
+    x += first_row * K;
+    weight += size_t(first_output) * K;
+    float result[Rows][TM] = {};
+    int col = ((split_k ? simd_group * 32 : 0) + lane) * 4;
+    for (int iter = 0; iter < K / block_k; ++iter, col += block_k) {
+        verify_accumulate<T, K, Rows, TM, false>(x, weight, col, active, outputs, result);
+    }
+    if constexpr (K % block_k != 0) {
+        verify_accumulate<T, K, Rows, TM, true>(x, weight, col, active, outputs, result);
+    }
+
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        #pragma unroll
+        for (int m = 0; m < TM; ++m) {
+            #pragma unroll
+            for (ushort step = 16; step >= 1; step >>= 1) {
+                result[r][m] += simd_shuffle_down(result[r][m], step);
             }
         }
-
+    }
+    if constexpr (split_k) {
         if (lane == 0) {
-            for (int tm = 0; tm < TM; ++tm) {
-                out[row * O + out_row + tm] = static_cast<T>(result[tm]);
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                partials[simd_group * Rows + r] = result[r][0];
             }
         }
-    """,
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_group != 0) {
+            return;
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                #pragma unroll
+                for (int group = 1; group < 8; ++group) {
+                    result[r][0] += partials[group * Rows + r];
+                }
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            #pragma unroll
+            for (int m = 0; m < TM; ++m) {
+                if (r < active && m < outputs) {
+                    out[(first_row + r) * O + first_output + m] =
+                        static_cast<T>(result[r][m]);
+                }
+            }
+        }
+    }
+}
+"""
+
+
+@lru_cache(maxsize=4)
+def _dense_verify_kernel(projections: int):
+    # Dispatch the projections over consecutive threadgroups. Siblings keep
+    # their original weights and distinct contiguous outputs.
+    source = """
+    uint block = threadgroup_position_in_grid.x;
+    uint row_block = threadgroup_position_in_grid.z;
+    threadgroup float partials[8 * Rows];
+    """
+    for index in range(projections):
+        source += f"""
+        if (block < Blocks{index}) {{
+            verify_project<T, K, O{index}, R, Rows, Groups>(
+                x, weight{index}, out{index}, block, row_block,
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup, partials
+            );
+            return;
+        }}
+        block -= Blocks{index};
+        """
+    return mx.fast.metal_kernel(
+        name=f"exact_speculative_verify_gemv_{projections}",
+        input_names=["x", *(f"weight{i}" for i in range(projections))],
+        output_names=[f"out{i}" for i in range(projections)],
+        header=_DENSE_HEADER,
+        source=source,
     )
-    if mx.metal.is_available()
-    else None
-)
+
 
 _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV = (
     mx.fast.metal_kernel(
@@ -168,40 +236,73 @@ _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV = (
 
 
 def exact_speculative_verify_dense_available() -> bool:
-    return _EXACT_SPECULATIVE_VERIFY_GEMV is not None
+    return mx.metal.is_available()
 
 
 def exact_speculative_verify_weight(weight: mx.array, x: mx.array) -> mx.array | None:
     """Multiply a small verification block by a dense BF16/FP16 weight."""
-    if _EXACT_SPECULATIVE_VERIFY_GEMV is None or x.ndim != 3:
-        return None
+    outputs = exact_speculative_verify_weights((weight,), x)
+    return None if outputs is None else outputs[0]
 
-    batch, length, dimensions = x.shape
-    outputs = weight.shape[0]
+
+def exact_speculative_verify_weights(
+    weights: tuple[mx.array, ...], x: mx.array
+) -> tuple[mx.array, ...] | None:
+    """Project verification rows with up to four sibling dense matrices."""
     if (
-        outputs < 4
-        or outputs % 4 != 0
-        or dimensions >= 16 * outputs
-        or weight.dtype != x.dtype
+        not 1 <= len(weights) <= 4
+        or x.ndim != 3
+        or x.dtype not in (mx.bfloat16, mx.float16)
+        or not exact_speculative_verify_dense_available()
+        or mx.default_device() != mx.gpu
     ):
         return None
 
+    batch, length, dimensions = x.shape
     rows = batch * length
-    padded_rows = ((rows + 7) // 8) * 8
-    out = _EXACT_SPECULATIVE_VERIFY_GEMV(
-        inputs=[x.reshape(rows, dimensions), weight],
-        template=[
-            ("T", x.dtype),
-            ("K", dimensions),
-            ("O", outputs),
-            ("R", rows),
-        ],
-        grid=(32, outputs // 4, padded_rows),
-        threadgroup=(32, 1, 8),
-        output_shapes=[(rows, outputs)],
-        output_dtypes=[x.dtype],
-    )[0]
-    return out.reshape(batch, length, outputs)
+    # K <= 64 and one-output matmuls have different native reduction trees.
+    if (
+        not rows
+        or dimensions <= 64
+        or any(
+            weight.ndim != 2
+            or weight.shape[0] < 2
+            or weight.shape[1] != dimensions
+            or weight.dtype != x.dtype
+            for weight in weights
+        )
+    ):
+        return None
+
+    widths = [weight.shape[0] for weight in weights]
+    groups = 8 if any(dimensions >= 16 * n or n >= 4096 for n in widths) else 4
+    tile_rows = min(rows, 4)
+    template = [
+        ("T", x.dtype),
+        ("K", dimensions),
+        ("R", rows),
+        ("Rows", tile_rows),
+        ("Groups", groups),
+    ]
+    blocks = 0
+    for index, width in enumerate(widths):
+        split_k = dimensions >= 16 * width
+        outputs_per_group = 1 if split_k else groups * (1 if width < 4 else 4)
+        count = (width + outputs_per_group - 1) // outputs_per_group
+        template.extend(((f"O{index}", width), (f"Blocks{index}", count)))
+        blocks += count
+
+    threads = groups * 32
+    return tuple(
+        _dense_verify_kernel(len(weights))(
+            inputs=[x, *weights],
+            template=template,
+            grid=(blocks * threads, 1, (rows + tile_rows - 1) // tile_rows),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[(batch, length, width) for width in widths],
+            output_dtypes=[x.dtype] * len(weights),
+        )
+    )
 
 
 def exact_speculative_verify_switch_weight(
@@ -259,4 +360,5 @@ __all__ = [
     "exact_speculative_verify_dense_available",
     "exact_speculative_verify_switch_weight",
     "exact_speculative_verify_weight",
+    "exact_speculative_verify_weights",
 ]

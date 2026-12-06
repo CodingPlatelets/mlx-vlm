@@ -46,12 +46,6 @@ from .generation import (
     _build_metrics_envelope,
     _get_draft_block_size_from_env,
     get_configured_context_limit,
-    get_kv_group_size,
-    get_kv_quant_scheme,
-    get_kv_split_schemes,
-    get_quantized_kv_bits,
-    get_quantized_kv_split_bits,
-    get_quantized_kv_start,
     get_top_logprobs_k,
     get_trust_remote_code,
     load_local_drafter,
@@ -1116,39 +1110,19 @@ def _get_cached_model(
     vision_cache_size = cfg.vision_cache_size
     vision_cache = VisionFeatureCache(max_size=vision_cache_size)
 
-    kv_bits = cfg.kv_bits if cfg.kv_bits is not None else get_quantized_kv_bits()
-    default_key_bits, default_value_bits = get_quantized_kv_split_bits()
-    kv_key_bits = cfg.kv_key_bits if cfg.kv_key_bits is not None else default_key_bits
-    kv_value_bits = (
-        cfg.kv_value_bits if cfg.kv_value_bits is not None else default_value_bits
-    )
-    default_key_scheme, default_value_scheme = get_kv_split_schemes()
-    kv_key_scheme = (
-        cfg.kv_key_scheme if cfg.kv_key_scheme is not None else default_key_scheme
-    )
-    kv_value_scheme = (
-        cfg.kv_value_scheme if cfg.kv_value_scheme is not None else default_value_scheme
-    )
-    kv_group_size = (
-        cfg.kv_group_size if cfg.kv_group_size is not None else get_kv_group_size()
-    )
-    quantized_kv_start = (
-        cfg.quantized_kv_start
-        if cfg.quantized_kv_start is not None
-        else get_quantized_kv_start()
-    )
-    kv_quant_scheme = cfg.kv_quant_scheme or get_kv_quant_scheme()
+    kv_options = cfg.kv_options()
 
     runtime.apc_manager = _apc.from_env(
         model_namespace=_apc.apc_disk_namespace(
             model_path,
             adapter_path=adapter_path,
-            kv_bits=kv_bits,
-            kv_key_bits=kv_key_bits,
-            kv_value_bits=kv_value_bits,
-            kv_group_size=kv_group_size,
-            kv_quant_scheme=kv_quant_scheme,
-            quantized_kv_start=quantized_kv_start,
+            kv_bits=kv_options["kv_bits"],
+            kv_key_bits=kv_options["kv_key_bits"],
+            kv_value_bits=kv_options["kv_value_bits"],
+            kv_group_size=kv_options["kv_group_size"],
+            kv_quant_scheme=kv_options["kv_quant_scheme"],
+            quantized_kv_start=kv_options["quantized_kv_start"],
+            qsa_indexer_kv_dtype=kv_options["qsa_indexer_kv_dtype"],
         ),
         overrides=cfg.apc_overrides(),
     )
@@ -1167,16 +1141,9 @@ def _get_cached_model(
             model_path=model_path,
             adapter_path=adapter_path,
             vision_cache=vision_cache,
-            kv_bits=kv_bits,
-            kv_key_bits=kv_key_bits,
-            kv_value_bits=kv_value_bits,
-            kv_key_scheme=kv_key_scheme,
-            kv_value_scheme=kv_value_scheme,
-            kv_group_size=kv_group_size,
-            kv_quant_scheme=kv_quant_scheme,
-            quantized_kv_start=quantized_kv_start,
             top_logprobs_k=get_top_logprobs_k(),
             apc_manager=runtime.apc_manager,
+            **kv_options,
             **draft_options,
             load_progress_callback=progress.update,
         )
@@ -1195,7 +1162,7 @@ def _get_cached_model(
     # Dry-run APC layout when the shared pool is enabled (log-only; never blocks serve).
     if runtime.apc_manager is not None:
         try:
-            _apc.self_check_model_apc(model, kv_bits=kv_bits)
+            _apc.self_check_model_apc(model, kv_bits=kv_options["kv_bits"])
         except Exception as exc:
             logger.warning("APC self-check raised unexpectedly: %s", exc)
 

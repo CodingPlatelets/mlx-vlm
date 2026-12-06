@@ -90,6 +90,7 @@ class SpeculativeCacheTransaction:
         self.length = int(length)
         self._entries = entries
         self._positions = positions
+        self._index_positions = []
         self._rotating = {}
         self._active = True
 
@@ -142,6 +143,8 @@ class SpeculativeCacheTransaction:
             advance = read_position() - initial
             if advance > 0:
                 cache.trim(advance)
+        for trim_indexer, initial in self._index_positions:
+            trim_indexer(initial)
         self._active = False
 
     def cache_advance(self, cache) -> Optional[int]:
@@ -183,6 +186,13 @@ def start_speculative_cache(
                 read_position = _cache_position_reader(cache)
                 if read_position is not None and callable(getattr(cache, "trim", None)):
                     positions[id(cache)] = (cache, read_position, read_position())
+                # QSA appends raw indexer keys before the attention K/V update.
+                # A failed verification can advance only the indexer cursor.
+                trim_indexer = getattr(cache, "trim_indexer_to", None)
+                if callable(trim_indexer):
+                    transaction._index_positions.append(
+                        (trim_indexer, cache.index_offset)
+                    )
     except BaseException:
         transaction.abort()
         raise

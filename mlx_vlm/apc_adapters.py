@@ -447,7 +447,8 @@ def _state_clone(c, eval_targets, min_capacity_tokens):
 def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens):
     """Clone a cache that explicitly implements the snapshot protocol."""
     adapter = CheckpointAdapter()
-    fragment = adapter.capture(c, prefix_len=int(getattr(c, "offset", 0) or 0))
+    offset = getattr(c, "offset", 0)
+    fragment = adapter.capture(c, prefix_len=offset if isinstance(offset, int) else 0)
     if fragment is None:
         return None
     _eval_tree(fragment.payload, eval_targets)
@@ -472,7 +473,7 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
     ):
         if not c.is_single_row():
             return None
-        if c.empty():
+        if c.empty() and not _has_explicit_snapshot_contract(c):
             if isinstance(c, lm.BatchRotatingKVCache):
                 return lm.RotatingKVCache(max_size=int(c.max_size))
             return lm.KVCache()

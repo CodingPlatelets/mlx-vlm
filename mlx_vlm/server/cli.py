@@ -4,12 +4,8 @@ import os
 
 import uvicorn
 
-from ..generate import (
-    DEFAULT_KV_GROUP_SIZE,
-    DEFAULT_KV_QUANT_SCHEME,
-    DEFAULT_PREFILL_STEP_SIZE,
-    DEFAULT_QUANTIZED_KV_START,
-)
+from ..generate import DEFAULT_PREFILL_STEP_SIZE
+from ..kv_quant import NVFP4_SCHEME, QSA_INDEXER_KV_DTYPES
 from .generation import (
     DEFAULT_ENABLE_THINKING,
     GenerationArguments,
@@ -257,26 +253,33 @@ def main():
     parser.add_argument(
         "--kv-quant-scheme",
         type=str,
-        choices=("uniform", "turboquant"),
-        default=DEFAULT_KV_QUANT_SCHEME,
-        help="KV cache quantization backend.",
+        choices=("uniform", "turboquant", NVFP4_SCHEME),
+        default=None,
+        help="KV cache quantization backend. NVFP4 uses 4 bits, group size 16, "
+        "and start index 0.",
+    )
+    parser.add_argument(
+        "--qsa-indexer-kv-dtype",
+        choices=QSA_INDEXER_KV_DTYPES,
+        default=None,
+        help="Qwen4 QSA pooled indexer key dtype (default: bf16).",
     )
     parser.add_argument(
         "--kv-group-size",
         type=int,
-        default=DEFAULT_KV_GROUP_SIZE,
+        default=None,
         help="Group size for uniform KV cache quantization.",
     )
     parser.add_argument(
         "--max-kv-size",
         type=int,
         default=None,
-        help="Maximum KV cache size in tokens.",
+        help="Maximum prompt plus generation tokens per request.",
     )
     parser.add_argument(
         "--quantized-kv-start",
         type=int,
-        default=DEFAULT_QUANTIZED_KV_START,
+        default=None,
         help="Start index for quantized KV cache.",
     )
     parser.add_argument(
@@ -467,11 +470,16 @@ def main():
         os.environ["KV_KEY_SCHEME"] = args.kv_key_scheme
     if args.kv_value_scheme is not None:
         os.environ["KV_VALUE_SCHEME"] = args.kv_value_scheme
-    os.environ["KV_GROUP_SIZE"] = str(args.kv_group_size)
-    os.environ["KV_QUANT_SCHEME"] = args.kv_quant_scheme
+    if args.kv_group_size is not None:
+        os.environ["KV_GROUP_SIZE"] = str(args.kv_group_size)
+    if args.kv_quant_scheme is not None:
+        os.environ["KV_QUANT_SCHEME"] = args.kv_quant_scheme
+    if args.qsa_indexer_kv_dtype is not None:
+        os.environ["QSA_INDEXER_KV_DTYPE"] = args.qsa_indexer_kv_dtype
     if args.max_kv_size is not None:
         os.environ["MAX_KV_SIZE"] = str(args.max_kv_size)
-    os.environ["QUANTIZED_KV_START"] = str(args.quantized_kv_start)
+    if args.quantized_kv_start is not None:
+        os.environ["QUANTIZED_KV_START"] = str(args.quantized_kv_start)
     if args.expert_cache_gb is not None:
         os.environ["EXPERT_CACHE_GB"] = str(args.expert_cache_gb)
     if args.top_logprobs_k is not None:
@@ -514,7 +522,11 @@ def main():
 
     # The runtime was imported before CLI flags populated the environment.
     # Capture the final startup values for live settings and replace/reset.
-    runtime.config = RuntimeConfig.from_env()
+    try:
+        runtime.config = RuntimeConfig.from_env()
+        runtime.config.kv_options()
+    except ValueError as exc:
+        parser.error(str(exc))
     uvicorn.run(
         "mlx_vlm.server:app",
         host=args.host,

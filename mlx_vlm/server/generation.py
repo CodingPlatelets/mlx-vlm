@@ -30,10 +30,19 @@ from ..generate import (  # noqa: F401 - compatibility re-exported by server.__i
     _make_cache,
     wired_limit,
 )
-from ..generate.common import DiffusionRNG, generation_stream
+from ..generate.common import DiffusionRNG, generation_kv_options, generation_stream
 from ..generate.diffusion import (
     is_diffusion_model,
     stream_diffusion_generate_from_kwargs,
+)
+from ..kv_quant import (
+    NVFP4_BITS,
+    NVFP4_GROUP_SIZE,
+    NVFP4_SCHEME,
+    kv_quant_scheme_from_env,
+    normalize_kv_options,
+    qsa_cache_identity,
+    resolve_qsa_indexer_kv_dtype,
 )
 from ..load_progress import ModelLoadCancelled
 from ..models.cache import cache_nbytes
@@ -294,7 +303,8 @@ def get_expert_cache_gb():
 
 
 def get_quantized_kv_bits():
-    kv_bits = float(os.environ.get("KV_BITS", 0))
+    default = NVFP4_BITS if get_kv_quant_scheme() == NVFP4_SCHEME else 0
+    kv_bits = float(os.environ.get("KV_BITS", default))
     return kv_bits or None
 
 
@@ -311,14 +321,19 @@ def get_kv_split_schemes():
 
 
 def get_kv_group_size():
-    return int(os.environ.get("KV_GROUP_SIZE", DEFAULT_KV_GROUP_SIZE))
+    default = DEFAULT_KV_GROUP_SIZE
+    if get_kv_quant_scheme() == NVFP4_SCHEME:
+        default = NVFP4_GROUP_SIZE
+    return int(os.environ.get("KV_GROUP_SIZE", default))
 
 
 def get_kv_quant_scheme():
-    return os.environ.get("KV_QUANT_SCHEME", DEFAULT_KV_QUANT_SCHEME)
+    return kv_quant_scheme_from_env()
 
 
 def get_max_kv_size(model: str):
+    if get_kv_quant_scheme() == NVFP4_SCHEME:
+        return get_configured_context_limit()
     max_kv_tokens = int(os.environ.get("MAX_KV_SIZE", 0))
     if max_kv_tokens == 0:
         return None
@@ -353,7 +368,8 @@ def _check_configured_context_budget(prompt_tokens: int, max_tokens: int):
 
 
 def get_quantized_kv_start():
-    return int(os.environ.get("QUANTIZED_KV_START", DEFAULT_QUANTIZED_KV_START))
+    default = 0 if get_kv_quant_scheme() == NVFP4_SCHEME else DEFAULT_QUANTIZED_KV_START
+    return int(os.environ.get("QUANTIZED_KV_START", default))
 
 
 def get_top_logprobs_k():
@@ -1106,9 +1122,9 @@ class ResponseGenerator:
         kv_value_bits=None,
         kv_key_scheme=None,
         kv_value_scheme=None,
-        kv_group_size=DEFAULT_KV_GROUP_SIZE,
-        kv_quant_scheme=DEFAULT_KV_QUANT_SCHEME,
-        quantized_kv_start=DEFAULT_QUANTIZED_KV_START,
+        kv_group_size=None,
+        kv_quant_scheme=None,
+        quantized_kv_start=None,
         top_logprobs_k=0,
         apc_manager: Optional["_apc.APCManager"] = None,
         draft_model_path: Optional[str] = None,
@@ -1117,6 +1133,7 @@ class ResponseGenerator:
         load_progress_callback=None,
         draft_block_size=_DRAFT_BLOCK_SIZE_FROM_ENV,
         draft_loader=load_local_drafter,
+        qsa_indexer_kv_dtype=None,
     ):
         self.model_path = model_path
         self.load_progress_callback = load_progress_callback
@@ -1131,14 +1148,31 @@ class ResponseGenerator:
         self.draft_block_size = draft_block_size
         self.draft_loader = draft_loader
         self.draft_model = None
-        self.kv_bits = kv_bits
+        (
+            self.kv_bits,
+            self.kv_quant_scheme,
+            self.kv_group_size,
+            self.quantized_kv_start,
+        ) = normalize_kv_options(
+            kv_bits,
+            kv_quant_scheme or get_kv_quant_scheme(),
+            kv_group_size,
+            quantized_kv_start,
+        )
+        self.qsa_indexer_kv_dtype = resolve_qsa_indexer_kv_dtype(qsa_indexer_kv_dtype)
+        self._qsa_cache_identity = qsa_cache_identity(
+            self.kv_quant_scheme,
+            self.qsa_indexer_kv_dtype,
+            self.kv_bits,
+            self.kv_group_size,
+            self.quantized_kv_start,
+            kv_key_bits,
+            kv_value_bits,
+        )
         self.kv_key_bits = kv_key_bits
         self.kv_value_bits = kv_value_bits
         self.kv_key_scheme = kv_key_scheme
         self.kv_value_scheme = kv_value_scheme
-        self.kv_group_size = kv_group_size
-        self.kv_quant_scheme = kv_quant_scheme
-        self.quantized_kv_start = quantized_kv_start
         self.top_logprobs_k = top_logprobs_k
         self.apc_manager = apc_manager
         self.prefill_step_size = (
@@ -1227,6 +1261,18 @@ class ResponseGenerator:
             )
         )
         stop_tokens.update(getattr(processor, "additional_eos_token_ids", ()))
+
+        lm = getattr(model, "language_model", model)
+        _, scheme, _, _, indexer_dtype = generation_kv_options(
+            lm,
+            getattr(self, "kv_bits", None),
+            getattr(self, "kv_quant_scheme", DEFAULT_KV_QUANT_SCHEME),
+            getattr(self, "kv_group_size", None),
+            getattr(self, "quantized_kv_start", None),
+            getattr(self, "qsa_indexer_kv_dtype", "bf16"),
+        )
+        if getattr(lm, "supports_nvfp4_kv_cache", False) is True:
+            lm.configure_qsa_cache(scheme, indexer_dtype)
 
         draft_model = None
         draft_kind = self.draft_kind_override
@@ -1349,6 +1395,7 @@ class ResponseGenerator:
                     "audio": raw_inputs.get("input_features"),
                     "video": raw_inputs.get("pixel_values_videos"),
                     "second_per_grid_ts": _apc.video_timing_key(raw_inputs),
+                    "qsa_cache": getattr(self, "_qsa_cache_identity", None),
                 },
                 model=getattr(self.model, "language_model", self.model),
                 processor=self.processor,
@@ -1929,6 +1976,7 @@ class ResponseGenerator:
                 kv_group_size=self.kv_group_size,
                 kv_quant_scheme=self.kv_quant_scheme,
                 quantized_kv_start=self.quantized_kv_start,
+                qsa_indexer_kv_dtype=getattr(self, "qsa_indexer_kv_dtype", "bf16"),
                 compute_logprobs=bool(args.logprobs),
                 top_logprobs_k=self.top_logprobs_k if args.logprobs else 0,
                 stream=generation_stream,

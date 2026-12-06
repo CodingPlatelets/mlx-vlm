@@ -449,6 +449,12 @@ def scaled_dot_product_attention(
             sinks=sinks,
         )
 
+    if getattr(cache, "mode", None) == "nvfp4":
+        keys, values = cache.dequantize(keys, values, dtype=queries.dtype)
+        return mx.fast.scaled_dot_product_attention(
+            queries, keys, values, scale=scale, mask=mask, sinks=sinks
+        )
+
     if hasattr(cache, "bits"):
         if sinks is not None:
             raise ValueError("Quantized SDPA does not support attention sinks.")

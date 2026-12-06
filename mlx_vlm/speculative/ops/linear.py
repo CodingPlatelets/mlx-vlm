@@ -7,6 +7,9 @@ from ...models.exact_speculative_verify import exact_speculative_verify_dense_av
 from ...models.exact_speculative_verify import (
     exact_speculative_verify_weight as _target_verify_weight,
 )
+from ...models.exact_speculative_verify import (
+    exact_speculative_verify_weights as _target_verify_weights,
+)
 from ...models.quantized_verifier import (
     optimized_affine_argmax as _target_verify_optimized_affine_argmax,
 )
@@ -79,8 +82,18 @@ def _target_verify_singletons(fn, x: mx.array) -> mx.array:
     return mx.concatenate(rows, axis=0)
 
 
-def _target_verify_linear(linear, x: mx.array) -> mx.array:
-    if not _use_target_verify_dense(linear, x):
+def _target_verify_linear(linear, x: mx.array, *, stable_singleton=False) -> mx.array:
+    verify = _use_target_verify_dense(linear, x)
+    if (
+        (verify or stable_singleton)
+        and isinstance(linear, nn.Linear)
+        and "bias" not in linear
+    ):
+        out = _target_verify_weight(linear.weight, x)
+        if out is not None:
+            return out
+
+    if not verify:
         return linear(x)
 
     if isinstance(linear, nn.QuantizedLinear):
@@ -91,20 +104,22 @@ def _target_verify_linear(linear, x: mx.array) -> mx.array:
             return _target_verify_singletons(linear, x)
         return _target_verify_timewise(linear, x)
 
-    if isinstance(linear, nn.Linear) and "bias" not in linear:
-        out = _target_verify_weight(linear.weight, x)
-        if out is not None:
-            return out
-
     # Scaled NVFP4 wrappers must retain their FP32 projection and global scale
     # before rounding to the input dtype, with the same reduction as decode.
     return _target_verify_singletons(linear, x)
 
 
-def _target_verify_linears(linears, x: mx.array):
+def _target_verify_linears(linears, x: mx.array, *, stable_singleton=False):
+    multirow = x.ndim == 3 and (x.shape[0] > 1 or x.shape[1] > 1)
+    if (multirow or stable_singleton) and all(
+        isinstance(linear, nn.Linear) and "bias" not in linear for linear in linears
+    ):
+        out = _target_verify_weights(tuple(linear.weight for linear in linears), x)
+        if out is not None:
+            return out
+
     if not (
-        x.ndim == 3
-        and (x.shape[0] > 1 or x.shape[1] > 1)
+        multirow
         and all(
             isinstance(linear, (nn.Linear, nn.QuantizedLinear, ScaledQuantizedLinear))
             for linear in linears
@@ -113,6 +128,11 @@ def _target_verify_linears(linears, x: mx.array):
         out = _decode_quantized_linears_fused(linears, x)
         if out is not None:
             return out
+        if stable_singleton:
+            return tuple(
+                _target_verify_linear(linear, x, stable_singleton=True)
+                for linear in linears
+            )
         return tuple(linear(x) for linear in linears)
 
     out = _target_verify_quantized_linears(linears, x)
@@ -121,14 +141,17 @@ def _target_verify_linears(linears, x: mx.array):
     return tuple(_target_verify_linear(linear, x) for linear in linears)
 
 
-def _target_verify_embedding_as_linear(embedding, x: mx.array):
-    if not (x.ndim == 3 and (x.shape[0] > 1 or x.shape[1] > 1)):
+def _target_verify_embedding_as_linear(embedding, x: mx.array, *, stable_singleton=False):
+    multirow = x.ndim == 3 and (x.shape[0] > 1 or x.shape[1] > 1)
+    if not (multirow or stable_singleton):
         return embedding.as_linear(x)
 
     out = _target_verify_weight(embedding.weight, x)
     if out is not None:
         return out
 
+    if not multirow:
+        return embedding.as_linear(x)
     return _target_verify_timewise(embedding.as_linear, x)
 
 

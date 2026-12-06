@@ -1,11 +1,61 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 TURBOQUANT_SCHEME = "turboquant"
 UNIFORM_SCHEME = "uniform"
+NVFP4_SCHEME = "nvfp4"
+NVFP4_BITS = 4
+NVFP4_GROUP_SIZE = 16
+DEFAULT_KV_GROUP_SIZE = 64
+DEFAULT_QUANTIZED_KV_START = 5000
+QSA_INDEXER_KV_DTYPES = ("bf16", "fp8")
+
+
+def kv_quant_scheme_from_env() -> str:
+    scheme = os.environ.get("KV_QUANT_SCHEME")
+    if scheme:
+        return scheme.strip().lower()
+    if os.environ.get("QSA_KV_CACHE_DTYPE", "").strip().lower() == NVFP4_SCHEME:
+        return NVFP4_SCHEME
+    return UNIFORM_SCHEME
+
+
+def resolve_qsa_indexer_kv_dtype(dtype: Optional[str] = None) -> str:
+    if dtype is None:
+        dtype = os.environ.get("QSA_INDEXER_KV_DTYPE", "bf16")
+    dtype = dtype.strip().lower()
+    if dtype not in QSA_INDEXER_KV_DTYPES:
+        raise ValueError(f"QSA indexer KV dtype must be bf16 or fp8, got {dtype!r}")
+    return dtype
+
+
+def normalize_kv_options(
+    kv_bits: Optional[float],
+    kv_quant_scheme: Optional[str],
+    kv_group_size: Optional[int],
+    quantized_kv_start: Optional[int],
+) -> tuple[Optional[float], str, int, int]:
+    scheme = kv_quant_scheme or UNIFORM_SCHEME
+    if scheme == NVFP4_SCHEME:
+        if (
+            kv_bits not in (None, NVFP4_BITS)
+            or kv_group_size not in (None, NVFP4_GROUP_SIZE)
+            or quantized_kv_start not in (None, 0)
+        ):
+            raise ValueError(
+                "NVFP4 KV cache requires 4 bits, group size 16 and start index 0"
+            )
+        return NVFP4_BITS, scheme, NVFP4_GROUP_SIZE, 0
+    return (
+        kv_bits,
+        scheme,
+        DEFAULT_KV_GROUP_SIZE if kv_group_size is None else kv_group_size,
+        DEFAULT_QUANTIZED_KV_START if quantized_kv_start is None else quantized_kv_start,
+    )
 
 
 @dataclass(frozen=True)
@@ -32,6 +82,10 @@ class KVQuantPolicy:
     @property
     def is_turboquant(self) -> bool:
         return self.key.is_turboquant and self.value.is_turboquant
+
+    @property
+    def is_nvfp4(self) -> bool:
+        return self.key.scheme == self.value.scheme == NVFP4_SCHEME
 
     @property
     def scheme(self) -> str:
@@ -95,11 +149,55 @@ def kv_quant_fingerprint(
     quantized_kv_start: Any,
     kv_key_bits: Any = None,
     kv_value_bits: Any = None,
+    qsa_indexer_kv_dtype: str = "bf16",
 ) -> str:
+    if kv_quant_scheme == NVFP4_SCHEME:
+        kv_bits, kv_quant_scheme, kv_group_size, quantized_kv_start = (
+            normalize_kv_options(
+                kv_bits, kv_quant_scheme, kv_group_size, quantized_kv_start
+            )
+        )
     descriptor = f"kv{kv_bits}-{kv_group_size}-{kv_quant_scheme}-{quantized_kv_start}"
     if kv_key_bits is not None or kv_value_bits is not None:
         descriptor += f"-k{kv_key_bits}-v{kv_value_bits}"
+    if qsa_indexer_kv_dtype != "bf16":
+        descriptor += f"-qsa-indexer-{qsa_indexer_kv_dtype}"
     return descriptor
+
+
+def qsa_cache_identity(
+    kv_quant_scheme: str,
+    qsa_indexer_kv_dtype: str,
+    kv_bits=None,
+    kv_group_size=None,
+    quantized_kv_start=None,
+    kv_key_bits=None,
+    kv_value_bits=None,
+) -> Optional[str]:
+    if kv_quant_scheme != NVFP4_SCHEME and qsa_indexer_kv_dtype == "bf16":
+        return None
+    return kv_quant_fingerprint(
+        kv_bits,
+        kv_group_size,
+        kv_quant_scheme,
+        quantized_kv_start,
+        kv_key_bits,
+        kv_value_bits,
+        qsa_indexer_kv_dtype,
+    )
+
+
+def apc_quant_config(
+    policy: Optional[KVQuantPolicy],
+    qsa_indexer_kv_dtype: str,
+    *,
+    qsa_kv_quant_scheme: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    config = policy.to_config() if policy is not None else {}
+    if qsa_kv_quant_scheme is not None:
+        config.setdefault("scheme", qsa_kv_quant_scheme)
+        config["qsa_indexer_kv_dtype"] = qsa_indexer_kv_dtype
+    return config or None
 
 
 def kv_bits_for_model(model, kv_bits):
@@ -112,12 +210,26 @@ def kv_bits_for_model(model, kv_bits):
 def from_legacy(
     kv_bits: Optional[float],
     kv_quant_scheme: Optional[str] = None,
-    kv_group_size: int = 64,
+    kv_group_size: Optional[int] = None,
     kv_key_bits: Optional[float] = None,
     kv_value_bits: Optional[float] = None,
     kv_key_scheme: Optional[str] = None,
     kv_value_scheme: Optional[str] = None,
 ) -> Optional[KVQuantPolicy]:
+    if kv_quant_scheme == NVFP4_SCHEME:
+        bits, _, group_size, _ = normalize_kv_options(
+            kv_bits, kv_quant_scheme, kv_group_size, None
+        )
+        if (
+            kv_key_bits not in (None, bits)
+            or kv_value_bits not in (None, bits)
+            or kv_key_scheme not in (None, NVFP4_SCHEME)
+            or kv_value_scheme not in (None, NVFP4_SCHEME)
+        ):
+            raise ValueError("NVFP4 KV cache requires NVFP4 for keys and values")
+        spec = KVQuantSpec(NVFP4_SCHEME, bits, group_size)
+        return KVQuantPolicy(bits=bits, key=spec, value=spec)
+
     if kv_bits is None:
         return None
 
@@ -134,7 +246,7 @@ def from_legacy(
         default_value_bits = float(kv_value_bits) if kv_value_bits is not None else bits
         scheme = UNIFORM_SCHEME
 
-    group_size = int(kv_group_size)
+    group_size = DEFAULT_KV_GROUP_SIZE if kv_group_size is None else int(kv_group_size)
     key_scheme = _validate_scheme(kv_key_scheme, scheme)
     value_scheme = _validate_scheme(kv_value_scheme, scheme)
 
@@ -185,7 +297,7 @@ def from_config(config: Optional[Dict[str, Any]]) -> Optional[KVQuantPolicy]:
     return from_legacy(
         config.get("bits"),
         config.get("scheme"),
-        int(config.get("group_size", 64)),
+        config.get("group_size"),
         config.get("key_bits"),
         config.get("value_bits"),
         config.get("key_scheme"),

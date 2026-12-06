@@ -11,10 +11,30 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
+from ..kv_quant import (
+    NVFP4_SCHEME,
+    QSA_INDEXER_KV_DTYPES,
+    from_legacy as kv_quant_from_legacy,
+    kv_quant_scheme_from_env,
+    normalize_kv_options,
+    resolve_qsa_indexer_kv_dtype,
+)
+
 TEXT_KINDS: Tuple[str, ...] = ("text_generation",)
 VISION_KINDS: Tuple[str, ...] = ("image_generation", "image_edit")
 
-KV_SCHEMES: Tuple[str, ...] = ("uniform", "turboquant")
+KV_SPLIT_SCHEMES: Tuple[str, ...] = ("uniform", "turboquant")
+KV_SCHEMES = (*KV_SPLIT_SCHEMES, NVFP4_SCHEME)
+_KV_POLICY_FIELDS = (
+    "kv_bits",
+    "kv_quant_scheme",
+    "kv_group_size",
+    "quantized_kv_start",
+    "kv_key_bits",
+    "kv_value_bits",
+    "kv_key_scheme",
+    "kv_value_scheme",
+)
 DEFAULT_TOKEN_QUEUE_TIMEOUT = 600.0
 DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE = 16
 
@@ -48,6 +68,14 @@ KNOBS: Tuple[
         None,
         "KV quantization group size.",
     ),
+    (
+        "qsa_indexer_kv_dtype",
+        "str",
+        "bf16",
+        TEXT_KINDS,
+        QSA_INDEXER_KV_DTYPES,
+        "Qwen4 QSA pooled indexer key dtype.",
+    ),
     ("kv_key_bits", "float_or_none", None, TEXT_KINDS, None, "Split KV key bits."),
     ("kv_value_bits", "float_or_none", None, TEXT_KINDS, None, "Split KV value bits."),
     (
@@ -55,7 +83,7 @@ KNOBS: Tuple[
         "str_or_none",
         None,
         TEXT_KINDS,
-        KV_SCHEMES,
+        KV_SPLIT_SCHEMES,
         "Split KV key scheme.",
     ),
     (
@@ -63,7 +91,7 @@ KNOBS: Tuple[
         "str_or_none",
         None,
         TEXT_KINDS,
-        KV_SCHEMES,
+        KV_SPLIT_SCHEMES,
         "Split KV value scheme.",
     ),
     (
@@ -170,7 +198,7 @@ KNOBS: Tuple[
         None,
         TEXT_KINDS,
         None,
-        "Requested context budget (tokens).",
+        "Maximum prompt plus generation tokens per request. Native QSA caches grow on demand.",
     ),
     (
         "token_queue_timeout",
@@ -356,6 +384,7 @@ class RuntimeConfig:
     embedding_image_batch_size: int = DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE
     min_pixels: Optional[int] = None
     max_pixels: Optional[int] = None
+    qsa_indexer_kv_dtype: str = "bf16"
 
     _lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
@@ -368,7 +397,8 @@ class RuntimeConfig:
     def from_env(cls) -> "RuntimeConfig":
         cfg = cls(
             kv_bits=_env_float("KV_BITS", None),
-            kv_quant_scheme=os.environ.get("KV_QUANT_SCHEME", "uniform"),
+            kv_quant_scheme=kv_quant_scheme_from_env(),
+            qsa_indexer_kv_dtype=resolve_qsa_indexer_kv_dtype(),
             kv_group_size=_env_int("KV_GROUP_SIZE", None),
             kv_key_bits=_env_float("KV_KEY_BITS", None),
             kv_value_bits=_env_float("KV_VALUE_BITS", None),
@@ -456,6 +486,20 @@ class RuntimeConfig:
         with self._lock:
             return {name: getattr(self, name) for name in _IMAGE_PIXEL_LIMITS}
 
+    def kv_options(self) -> Dict[str, Any]:
+        """Snapshot effective cache settings for model construction."""
+        with self._lock:
+            options = {name: getattr(self, name) for name in _KV_POLICY_FIELDS}
+            options["qsa_indexer_kv_dtype"] = self.qsa_indexer_kv_dtype
+        bits, scheme, group_size, start = _resolve_kv_policy(options)
+        options.update(
+            kv_bits=bits,
+            kv_quant_scheme=scheme,
+            kv_group_size=group_size,
+            quantized_kv_start=start,
+        )
+        return options
+
     def apply_changes(
         self, payload: Dict[str, Any], op: str = "merge"
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -526,6 +570,15 @@ class RuntimeConfig:
                     if name in applied:
                         del applied[name]
                         rejected.append({"name": name, "reason": reason})
+            if candidate["kv_quant_scheme"] == NVFP4_SCHEME:
+                try:
+                    _resolve_kv_policy(candidate)
+                except ValueError as exc:
+                    for name in _KV_POLICY_FIELDS:
+                        candidate[name] = getattr(self, name)
+                        if name in applied:
+                            del applied[name]
+                            rejected.append({"name": name, "reason": str(exc)})
             for name, value in candidate.items():
                 setattr(self, name, value)
         return applied, rejected
@@ -562,6 +615,27 @@ class RuntimeConfig:
                 items.append((name, value))
         blob = json.dumps(sorted(items), sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()
+
+
+def _resolve_kv_policy(options):
+    effective = normalize_kv_options(
+        options["kv_bits"],
+        options["kv_quant_scheme"],
+        options["kv_group_size"],
+        options["quantized_kv_start"],
+    )
+    bits, scheme, group_size, _ = effective
+    if scheme == NVFP4_SCHEME:
+        kv_quant_from_legacy(
+            bits,
+            scheme,
+            group_size,
+            options["kv_key_bits"],
+            options["kv_value_bits"],
+            options["kv_key_scheme"],
+            options["kv_value_scheme"],
+        )
+    return effective
 
 
 def _coerce(kind: str, raw: Any, allowed: Optional[List[str]] = None) -> Any:

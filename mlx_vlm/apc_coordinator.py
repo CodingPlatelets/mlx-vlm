@@ -169,12 +169,20 @@ class APCCoordinator:
     def legacy_mode(self) -> Optional[str]:
         return self.plan.legacy_mode if self.enabled else None
 
-    def fresh_cache(self) -> List[Any]:
+    def fresh_cache(self, kv_quant_config: Optional[dict] = None) -> List[Any]:
         language_model = getattr(self.model, "language_model", self.model)
         make_cache = getattr(language_model, "make_cache", None) or getattr(
             self.model, "make_cache", None
         )
         if callable(make_cache):
+            if getattr(language_model, "supports_nvfp4_kv_cache", False):
+                config = kv_quant_config or {}
+                return list(
+                    make_cache(
+                        kv_quant_scheme=config.get("scheme"),
+                        qsa_indexer_kv_dtype=config.get("qsa_indexer_kv_dtype"),
+                    )
+                )
             return list(make_cache())
         from .models.cache import make_prompt_cache
 
@@ -329,7 +337,9 @@ class APCCoordinator:
 
         if self.is_checkpoint:
             row_caches = [
-                pick["warm_cache"] if pick is not None else self.fresh_cache()
+                pick["warm_cache"]
+                if pick is not None
+                else self.fresh_cache(kv_quant_config)
                 for pick in picks
             ]
             caches, max_prefix = _merge_and_release_cache_rows(

@@ -15,8 +15,12 @@ from transformers import PreTrainedTokenizer
 from .. import apc as _apc
 from .._generation_stream import on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
-from ..kv_quant import kv_bits_for_model
-from ..models import cache
+from ..kv_quant import (
+    NVFP4_SCHEME,
+    QSA_INDEXER_KV_DTYPES,
+    apc_quant_config,
+    qsa_cache_identity,
+)
 from ..prompt_utils import apply_chat_template
 from ..speculative.utils import format_speculative_stats
 from ..tokenizer_utils import make_streaming_detokenizer
@@ -32,18 +36,17 @@ from .audio import generate_audio
 from .common import (
     DEFAULT_DIFFUSION_MAX_DENOISING_STEPS,
     DEFAULT_DIFFUSION_MIN_CANVAS_LENGTH,
-    DEFAULT_KV_GROUP_SIZE,
-    DEFAULT_KV_QUANT_SCHEME,
     DEFAULT_MAX_TOKENS,
     DEFAULT_MIN_P,
     DEFAULT_PREFILL_STEP_SIZE,
-    DEFAULT_QUANTIZED_KV_START,
     DEFAULT_REPETITION_CONTEXT_SIZE,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
     GenerationResult,
+    generation_kv_options,
     generation_stream,
+    make_generation_prompt_cache,
     resolve_sampling_defaults,
     wired_limit,
 )
@@ -515,21 +518,27 @@ def parse_arguments():
     parser.add_argument(
         "--kv-quant-scheme",
         type=str,
-        choices=("uniform", "turboquant"),
-        default=DEFAULT_KV_QUANT_SCHEME,
-        help="KV cache quantization backend. Fractional --kv-bits values use "
-        "TurboQuant automatically.",
+        choices=("uniform", "turboquant", NVFP4_SCHEME),
+        default=None,
+        help="KV cache quantization backend. NVFP4 fixes 4 bits, group size 16, "
+        "and start index 0. Fractional --kv-bits values select TurboQuant.",
+    )
+    parser.add_argument(
+        "--qsa-indexer-kv-dtype",
+        choices=QSA_INDEXER_KV_DTYPES,
+        default=None,
+        help="Qwen4 QSA pooled indexer key dtype (default: bf16).",
     )
     parser.add_argument(
         "--kv-group-size",
         type=int,
-        default=DEFAULT_KV_GROUP_SIZE,
+        default=None,
         help="Group size for uniform KV cache quantization.",
     )
     parser.add_argument(
         "--quantized-kv-start",
         type=int,
-        default=DEFAULT_QUANTIZED_KV_START,
+        default=None,
         help="Start index for the quantized KV cache.",
     )
     parser.add_argument(
@@ -919,6 +928,37 @@ def stream_generate(
         )
         return
 
+    (
+        kv_bits,
+        kv_quant_scheme,
+        kv_group_size,
+        quantized_kv_start,
+        qsa_indexer_kv_dtype,
+    ) = generation_kv_options(
+        model,
+        kwargs.get("kv_bits"),
+        kwargs.get("kv_quant_scheme"),
+        kwargs.get("kv_group_size"),
+        kwargs.get("quantized_kv_start"),
+        kwargs.get("qsa_indexer_kv_dtype"),
+    )
+    kwargs.update(
+        kv_bits=kv_bits,
+        kv_quant_scheme=kv_quant_scheme,
+        kv_group_size=kv_group_size,
+        quantized_kv_start=quantized_kv_start,
+        qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
+    )
+    cache_identity = qsa_cache_identity(
+        kv_quant_scheme,
+        qsa_indexer_kv_dtype,
+        kv_bits,
+        kv_group_size,
+        quantized_kv_start,
+        kwargs.get("kv_key_bits"),
+        kwargs.get("kv_value_bits"),
+    )
+
     vision_time = 0.0
     if pixel_values is not None:
         vision_start = time.perf_counter()
@@ -999,14 +1039,18 @@ def stream_generate(
                 "second_per_grid_ts": video_timing,
                 "embeddings": custom_inputs_embeds,
                 "masks": custom_mask,
+                "qsa_cache": cache_identity,
             },
             model=model,
             processor=processor,
         )
 
+    cache_identity_kwargs = (
+        {"cache_identity": cache_identity} if cache_identity else {}
+    )
     if prompt_cache_state is not None and prompt_cache_state.cache is not None:
         prefix_len = prompt_cache_state.find_prefix_length(
-            full_input_ids_list, video_timing=video_timing
+            full_input_ids_list, video_timing=video_timing, **cache_identity_kwargs
         )
         kv_cache = prompt_cache_state.cache
         # None => a cache can't be trimmed back to the shared prefix (wrapped
@@ -1053,16 +1097,23 @@ def stream_generate(
                 kwargs.pop("cached_image_features", None)
                 apc_blocks_in_use = matched_blocks
                 _quant_policy = kv_quant_from_legacy(
-                    kv_bits_for_model(model, kwargs.get("kv_bits")),
-                    kwargs.get("kv_quant_scheme"),
-                    kwargs.get("kv_group_size", 64),
+                    kv_bits,
+                    kv_quant_scheme,
+                    kv_group_size,
                     kwargs.get("kv_key_bits"),
                     kwargs.get("kv_value_bits"),
                     kwargs.get("kv_key_scheme"),
                     kwargs.get("kv_value_scheme"),
                 )
-                _quant_cfg = (
-                    _quant_policy.to_config() if _quant_policy is not None else None
+                _quant_cfg = apc_quant_config(
+                    _quant_policy,
+                    qsa_indexer_kv_dtype,
+                    qsa_kv_quant_scheme=(
+                        kv_quant_scheme
+                        if getattr(model.language_model, "supports_nvfp4_kv_cache", False)
+                        is True
+                        else None
+                    ),
                 )
                 kwargs["prompt_cache"] = apc_coordinator.materialize_single(
                     plan,
@@ -1100,9 +1151,11 @@ def stream_generate(
 
     # Ensure we have a prompt_cache we can track for reuse.
     if "prompt_cache" not in kwargs:
-        kwargs["prompt_cache"] = cache.make_prompt_cache(
-            model.language_model,
+        kwargs["prompt_cache"] = make_generation_prompt_cache(
+            model,
             max_kv_size=kwargs.get("max_kv_size", None),
+            kv_quant_scheme=kv_quant_scheme,
+            qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
         )
     tracked_cache = kwargs["prompt_cache"]
 
@@ -1227,7 +1280,9 @@ def stream_generate(
             all_ids = full_input_ids_list + [
                 t.item() if hasattr(t, "item") else t for t in generated_tokens
             ]
-            prompt_cache_state.update(all_ids, tracked_cache, video_timing=video_timing)
+            prompt_cache_state.update(
+                all_ids, tracked_cache, video_timing=video_timing, **cache_identity_kwargs
+            )
 
         # APC: harvest new blocks from the post-generation KV state.
         if apc_coordinator is not None and not apc_coordinator.is_checkpoint:
@@ -1703,10 +1758,9 @@ def main():
             "kv_key_scheme": getattr(args, "kv_key_scheme", None),
             "kv_value_scheme": getattr(args, "kv_value_scheme", None),
             "kv_group_size": args.kv_group_size,
-            "kv_quant_scheme": getattr(
-                args, "kv_quant_scheme", DEFAULT_KV_QUANT_SCHEME
-            ),
+            "kv_quant_scheme": getattr(args, "kv_quant_scheme", None),
             "quantized_kv_start": args.quantized_kv_start,
+            "qsa_indexer_kv_dtype": getattr(args, "qsa_indexer_kv_dtype", None),
             **kwargs,
         }
         if args.resize_shape is not None:

@@ -19,15 +19,14 @@ from .cache_state import (
     iter_leaf_caches,
 )
 from .common import (
+    _append_arrays,
     _apply_thinking_budget,
     _batch_cache_left_padding,
     _dflash_block_total,
+    _draft_sampler_state_arrays,
     _filter_rope_deltas,
     _record_speculative_round,
     _requires_uniform_batch_acceptance,
-    _speculative_walk,
-    _speculative_walk_batch,
-    _speculative_walk_batch_uniform_acceptance,
     _SpeculativeSamplerRNG,
     generation_stream,
     verify_forward,
@@ -262,6 +261,38 @@ def _mtp_draft_hidden(lm: nn.Module, hidden: mx.array) -> mx.array:
     return prepare(hidden) if callable(prepare) else hidden
 
 
+def _mtp_walk_target_tokens(
+    draft_tokens: mx.array,
+    target_tokens: mx.array,
+    budgets: List[int],
+    *,
+    uniform: bool = False,
+) -> Tuple[List[int], List[List[int]]]:
+    """Join once at the host emission boundary, then walk the token IDs there."""
+    batch = draft_tokens.shape[0]
+    if len(budgets) != batch:
+        raise ValueError(f"expected {batch} token budgets, got {len(budgets)}")
+    if any(budget < 0 for budget in budgets):
+        raise ValueError("token budgets must be non-negative")
+    if batch == 0:
+        return [], []
+
+    mx.eval(draft_tokens, target_tokens)
+    draft_rows = draft_tokens.tolist()
+    target_rows = target_tokens.tolist()
+    accepted = [
+        next((i for i, (d, t) in enumerate(zip(draft, target)) if d != t), len(draft))
+        for draft, target in zip(draft_rows, target_rows)
+    ]
+    if uniform:
+        accepted = [min(accepted)] * len(accepted)
+    # Before the first mismatch the target row already contains the draft prefix.
+    return accepted, [
+        target[: min(count + 1, budget)]
+        for target, count, budget in zip(target_rows, accepted, budgets)
+    ]
+
+
 def _speculative_walk_deferred_greedy(
     lm: nn.Module,
     target_hidden: mx.array,
@@ -292,7 +323,6 @@ def _speculative_walk_deferred_greedy(
                 )
             else:
                 target_token = sampler(logprobs)
-        mx.eval(target_token)
         token = int(target_token.reshape(-1).item())
 
         if pos < n_draft and token == draft_list[pos]:
@@ -379,7 +409,6 @@ def _speculative_walk_batch_deferred_greedy(
             target_tokens = _sample_mtp_target(
                 sampler, logprobs, row_ids, base_positions, pos
             )
-        mx.eval(target_tokens)
         target_list = [int(token) for token in target_tokens.reshape(-1).tolist()]
 
         for row, token in enumerate(target_list):
@@ -427,7 +456,6 @@ def _speculative_walk_batch_deferred_uniform(
             target_tokens = _sample_mtp_target(
                 sampler, logprobs, row_ids, base_positions, pos
             )
-        mx.eval(target_tokens)
         target_list = [int(token) for token in target_tokens.reshape(-1).tolist()]
 
         if pos < n_draft and all(
@@ -485,11 +513,8 @@ def _mtp_acceptance_walk(
     row_id: int = 0,
     base_position: Optional[int] = None,
 ) -> Tuple[int, List[int]]:
-    if verify.target_tokens is not None:
-        mx.async_eval(verify.target_tokens, verify.hidden)
-        return _speculative_walk(draft_tokens, verify.target_tokens, budget)
-
-    if base_position is not None:
+    target_tokens = verify.target_tokens
+    if target_tokens is None and base_position is not None:
         target_tokens = _positioned_target_tokens(
             lm,
             verify.hidden,
@@ -497,9 +522,11 @@ def _mtp_acceptance_walk(
             row_id=row_id,
             base_position=base_position,
         )
-        if target_tokens is not None:
-            mx.async_eval(target_tokens, verify.hidden)
-            return _speculative_walk(draft_tokens, target_tokens, budget)
+    if target_tokens is not None:
+        [accepted], [tokens] = _mtp_walk_target_tokens(
+            draft_tokens, target_tokens.reshape(1, -1), [budget]
+        )
+        return accepted, tokens
 
     mx.async_eval(verify.hidden)
     return _speculative_walk_deferred_greedy(
@@ -820,20 +847,27 @@ class MTPBatch:
         padding = _batch_cache_left_padding(self.cache)
         verify = None
         try:
-            proposals = mx.concatenate(
-                [
-                    row.rng.draft_tokens(
-                        row.draft.draft_block,
-                        row.bonus,
-                        row.hidden,
-                        None,
-                        block_size,
-                        self.sampler,
-                        self.dtype,
-                        **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
+            proposal_rows = []
+            for row in self.rows:
+                args = (
+                    row.bonus, row.hidden, None, block_size, self.sampler, self.dtype
+                )
+                kwargs = _mtp_draft_kwargs(row.draft, self.greedy, self.sampler)
+                if row.rng.enabled:
+                    proposal = row.rng.draft_tokens(
+                        row.draft.draft_block, *args, **kwargs
                     )
-                    for row in self.rows
-                ]
+                else:
+                    proposal = row.draft.draft_block(*args, **kwargs)
+                proposal_rows.append(proposal)
+            if not self.rows[0].rng.enabled:
+                # Submit all request-owned draft rows together so the GPU can
+                # run them as the host builds the target's verification graph.
+                mx.async_eval(*proposal_rows)
+            proposals = (
+                proposal_rows[0]
+                if len(proposal_rows) == 1
+                else mx.concatenate(proposal_rows)
             )
             for row in self.rows:
                 _release_shared_kv(row.draft)
@@ -852,7 +886,9 @@ class MTPBatch:
                 self.sampler,
                 sample_target_tokens=self.greedy,
             )
-            self.rows[0].rng.target_eval(verify.hidden, verify.target_tokens)
+            target_rng = self.rows[0].rng
+            if target_rng.enabled or verify.target_tokens is None or profile_step:
+                target_rng.target_eval(verify.hidden, verify.target_tokens)
             submitted_at = time_ns() if profile_step else 0
             uniform = _mtp_use_uniform_deferred_walk(
                 self.draft,
@@ -862,13 +898,9 @@ class MTPBatch:
                 target_model=self.model,
             )
             if verify.target_tokens is not None:
-                accepted, tokens = _speculative_walk_batch(
-                    proposals, verify.target_tokens, budgets
+                accepted, tokens = _mtp_walk_target_tokens(
+                    proposals, verify.target_tokens, budgets, uniform=uniform
                 )
-                if uniform and len(set(accepted)) > 1:
-                    accepted, tokens = _speculative_walk_batch_uniform_acceptance(
-                        proposals, verify.target_tokens, accepted, budgets
-                    )
             else:
                 walk = (
                     _speculative_walk_batch_deferred_uniform
@@ -900,20 +932,29 @@ class MTPBatch:
                 list(range(len(self.rows))),
                 uniform=uniform,
             )
+            draft_state = []
             for i, (row, count, values) in enumerate(zip(self.rows, accepted, tokens)):
                 row.rng.target_sampled(sync_draft=not self.positioned)
                 commit = getattr(row.draft, "accept_verified_tokens", None)
-                if callable(commit):
-                    row.rng.draft_call(
-                        commit,
-                        verify.hidden[i : i + 1],
-                        proposals[i : i + 1],
-                        count,
-                        values,
-                        self.sampler,
-                        self.dtype,
-                        **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
-                    )
+                if not callable(commit):
+                    continue
+                commit_args = (
+                    verify.hidden[i : i + 1],
+                    proposals[i : i + 1],
+                    count,
+                    values,
+                    self.sampler,
+                    self.dtype,
+                )
+                commit_kwargs = _mtp_draft_kwargs(row.draft, self.greedy, self.sampler)
+                if row.rng.enabled:
+                    row.rng.draft_call(commit, *commit_args, **commit_kwargs)
+                else:
+                    result = commit(*commit_args, **commit_kwargs)
+                    _append_arrays(result, draft_state)
+                    draft_state.extend(_draft_sampler_state_arrays(row.draft))
+            if draft_state:
+                mx.async_eval(*draft_state)
             verify.commit(self.model, self.cache, accepted, block_size)
         except BaseException:
             if verify is not None:
@@ -1164,7 +1205,8 @@ def _mtp_cache_positions(
 ) -> Tuple[int, List[int]]:
     offset = _mtp_cache_offset(prompt_cache)
     if isinstance(offset, mx.array):
-        return int(offset.max().item()), [int(x) for x in offset.tolist()]
+        positions = [int(x) for x in offset.tolist()]
+        return max(positions), positions
     max_offset = int(offset)
     return max_offset, [max_offset] * batch_size
 
@@ -1428,24 +1470,16 @@ def _mtp_rounds_batch(
             # Walk per-row
             budgets = [max_tokens - emitted[active_idx[j]] for j in range(n_active)]
             if verify.target_tokens is not None:
-                sampler_rng.target_eval(verify.target_tokens, hidden_full)
-                accepted_list, new_tokens_list = _speculative_walk_batch(
-                    draft_tokens, verify.target_tokens, budgets
+                if sampler_rng.enabled:
+                    sampler_rng.target_eval(verify.target_tokens, hidden_full)
+                accepted_list, new_tokens_list = _mtp_walk_target_tokens(
+                    draft_tokens,
+                    verify.target_tokens,
+                    budgets,
+                    uniform=n_active > 1
+                    and _requires_uniform_batch_acceptance(draft_model, lm),
                 )
                 sampler_rng.sync_draft_to_target()
-                if (
-                    n_active > 1
-                    and _requires_uniform_batch_acceptance(draft_model, lm)
-                    and len(set(accepted_list)) > 1
-                ):
-                    accepted_list, new_tokens_list = (
-                        _speculative_walk_batch_uniform_acceptance(
-                            draft_tokens,
-                            verify.target_tokens,
-                            accepted_list,
-                            budgets,
-                        )
-                    )
             else:
                 sampler_rng.target_eval(hidden_full)
                 walk = (
@@ -1574,10 +1608,6 @@ def _mtp_rounds_batch(
                     # For row i, zero positions [valid - max_a + accepted_i, valid).
                     # (verify_start = valid - (max_a + 1), and tail begins at
                     # verify_start + accepted_i + 1 = valid - max_a + accepted_i.)
-                    K_arr = mx.array(K_next)  # ensure materialized for slicing
-                    V_arr = mx.array(V_next)
-                    K_arr = mx.array(K_arr)
-                    V_arr = mx.array(V_arr)
                     mask_rows = mx.arange(K_next.shape[-2])  # [valid]
                     # Build per-row mask: True where position should be kept.
                     # Shape [B_active, valid]. Row i keeps positions [0, valid - max_a + accepted_i).

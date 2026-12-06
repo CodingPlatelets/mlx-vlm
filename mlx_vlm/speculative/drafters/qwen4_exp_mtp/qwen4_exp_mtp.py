@@ -4,13 +4,18 @@ from typing import Dict, List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
+from ....kv_quant import (
+    NVFP4_SCHEME,
+    kv_quant_scheme_from_env,
+    resolve_qsa_indexer_kv_dtype,
+)
 from ....models.qwen3_5.language import _create_qwen3_5_attention_mask
 from ....models.qwen4_exp.language import (
-    QSAKVCache,
     Qwen4ExpDecoderLayer,
     Qwen4ExpGatedResidual,
     Qwen4ExpRMSNorm,
 )
+from ....models.qwen4_exp.qsa_kv_cache import QSAKVCache, QSANVFP4KVCache
 from ....models.switch_layers import move_expert_projection, split_expert_projection
 from ..mtp_base import AutoregressiveMTPDraftModel
 from .config import Qwen4ExpMTPConfig
@@ -44,6 +49,9 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
             raise ValueError("Qwen4ExpMTPConfig.text_config must be set")
 
         self.args = text_config
+        self._kv_quant_scheme = None
+        self._qsa_indexer_kv_dtype = None
+        self._target_qsa_cache_options = (None, None)
         hidden_size = text_config.hidden_size
         hc_hidden_size = text_config.hc_count * hidden_size
         self.pre_fc_norm_embedding = Qwen4ExpRMSNorm(
@@ -91,8 +99,48 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
         if getattr(args, "hc_count", None) != self.args.hc_count:
             raise ValueError("Qwen4-Exp target and MTP hc_count do not match.")
 
-    def make_cache(self) -> List[QSAKVCache]:
-        return [QSAKVCache() for _ in self.layers]
+    def configure_qsa_cache(self, kv_quant_scheme=None, qsa_indexer_kv_dtype=None):
+        self._kv_quant_scheme = kv_quant_scheme
+        self._qsa_indexer_kv_dtype = qsa_indexer_kv_dtype
+
+    def bind(self, target_model):
+        super().bind(target_model)
+        target = getattr(target_model, "language_model", target_model)
+        self._target_qsa_cache_options = (
+            getattr(target, "_kv_quant_scheme", None),
+            getattr(target, "_qsa_indexer_kv_dtype", None),
+        )
+        return self
+
+    def make_cache(
+        self, *, kv_quant_scheme=None, qsa_indexer_kv_dtype=None
+    ) -> List[QSAKVCache | QSANVFP4KVCache]:
+        target_scheme, target_dtype = self._target_qsa_cache_options
+        scheme = (
+            kv_quant_scheme
+            or self._kv_quant_scheme
+            or target_scheme
+            or kv_quant_scheme_from_env()
+        )
+        indexer_dtype = resolve_qsa_indexer_kv_dtype(
+            qsa_indexer_kv_dtype or self._qsa_indexer_kv_dtype or target_dtype
+        )
+        cache_type = QSANVFP4KVCache if scheme == NVFP4_SCHEME else QSAKVCache
+        return [cache_type(indexer_kv_dtype=indexer_dtype) for _ in self.layers]
+
+    def filter_batch(self, keep) -> None:
+        """Filter packed main KV and every indexer plane with the same rows."""
+        if not isinstance(keep, mx.array):
+            keep = mx.array(keep, dtype=mx.int32)
+        for cache in self._cache:
+            cache.filter(keep)
+        if self._seed_token is not None:
+            self._seed_token = self._seed_token[keep]
+        if self._seed_hidden is not None:
+            self._seed_hidden = self._seed_hidden[keep]
+        position = self._next_position
+        if isinstance(position, mx.array) and position.ndim > 0 and position.size > 1:
+            self._next_position = position[keep]
 
     def _target_hidden(self, hidden: mx.array) -> mx.array:
         expected = self.args.hc_count * self.args.hidden_size
@@ -125,7 +173,7 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
         token_embed: mx.array,
         hidden: mx.array,
         tokens: mx.array,
-        cache: Optional[List[QSAKVCache]],
+        cache: Optional[List[QSAKVCache | QSANVFP4KVCache]],
     ) -> Tuple[mx.array, mx.array]:
         hidden = self.fuse_inputs(token_embed, hidden)
         if cache is None:

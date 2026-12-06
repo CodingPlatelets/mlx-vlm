@@ -274,6 +274,7 @@ def apc_disk_namespace(
     kv_group_size: Any = None,
     kv_quant_scheme: Any = None,
     quantized_kv_start: Any = None,
+    qsa_indexer_kv_dtype: str = "bf16",
 ) -> str:
     """On-disk APC namespace fingerprinted by model identity + KV-quant + adapter schema.
 
@@ -291,6 +292,7 @@ def apc_disk_namespace(
         quantized_kv_start,
         kv_key_bits,
         kv_value_bits,
+        qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
     )
     fingerprint = _stable_int_hash(
         ADAPTER_SCHEMA_VERSION,
@@ -4040,8 +4042,8 @@ def _fill_stream_layer_cache(
     """
     from .models.cache import KVCache, QuantizedKVCache
 
-    if quantize and kv_quant_config is not None:
-        policy = kv_quant_from_config(kv_quant_config)
+    policy = kv_quant_from_config(kv_quant_config) if quantize else None
+    if policy is not None and not policy.is_nvfp4:
         from .turboquant import HybridQuantKVCache, TurboQuantKVCache
 
         if not policy.is_homogeneous:
@@ -4098,8 +4100,8 @@ def _fill_batch_layer_cache(
     """
     from .models.cache import BatchKVCache, BatchQuantizedKVCache
 
-    if quantize and kv_quant_config is not None:
-        policy = kv_quant_from_config(kv_quant_config)
+    policy = kv_quant_from_config(kv_quant_config) if quantize else None
+    if policy is not None and not policy.is_nvfp4:
         from .turboquant import BatchTurboQuantKVCache
 
         _reject_mixed_batch_policy(policy)
@@ -4399,6 +4401,10 @@ def _align_exact_batch_caches_to_kv_policy(
     """
     from .models.cache import BatchKVCache, should_quantize_kv_layer
 
+    policy = kv_quant_from_config(kv_quant_config)
+    if policy is None or policy.is_nvfp4:
+        return caches
+
     n = len(caches)
     out: List[Any] = []
     for layer_idx, c in enumerate(caches):
@@ -4424,6 +4430,52 @@ def _align_exact_batch_caches_to_kv_policy(
             )
         )
     return out
+
+
+def _align_qsa_checkpoint_rows(rows, prefix_lens, policy, indexer_dtype):
+    """Give cold rows the exact layout of the restored QSA rows."""
+    if not all(getattr(row, "preserve_auxiliary_kv_state", False) for row in rows):
+        return rows
+
+    from .models.qwen4_exp.qsa_kv_cache import (
+        QSAKVCache,
+        QSANVFP4KVCache,
+        QSAQuantizedKVCache,
+    )
+
+    if not all(
+        isinstance(row, (QSAKVCache, QSANVFP4KVCache, QSAQuantizedKVCache))
+        for row in rows
+    ):
+        return rows
+
+    warm = [row for row, length in zip(rows, prefix_lens) if length]
+    template = warm[0] if warm else rows[0]
+    dtype = indexer_dtype or template.indexer_kv_dtype
+    cache_class = type(template)
+    if policy is not None and policy.is_nvfp4:
+        cache_class = QSANVFP4KVCache
+    options = {"indexer_kv_dtype": dtype}
+    if cache_class is QSAQuantizedKVCache:
+        options.update(bits=template.bits, group_size=template.group_size)
+
+    # A warm checkpoint also contains hidden-state-derived index keys.
+    # Any incompatible warm entry requires a prompt replay.
+    if any(
+        type(row) is not cache_class
+        or row.indexer_kv_dtype != dtype
+        or (
+            cache_class is QSAQuantizedKVCache
+            and (row.bits, row.group_size) != (template.bits, template.group_size)
+        )
+        for row in warm
+    ):
+        return None
+
+    return [
+        row if length else cache_class(**options)
+        for row, length in zip(rows, prefix_lens)
+    ]
 
 
 def make_warm_batch_exact_cache_multi(
@@ -4484,18 +4536,22 @@ def _merge_and_release_cache_rows(
     if any(not isinstance(row, list) for row in row_caches):
         raise TypeError("Merging and releasing caches requires owned row lists")
 
+    policy = kv_quant_from_config(kv_quant_config)
+    indexer_dtype = (kv_quant_config or {}).get("qsa_indexer_kv_dtype")
     out: List[Any] = []
     for entry_idx in range(num_entries):
-        merged = _merge_exact_cache_entries(
-            [row[entry_idx] for row in row_caches],
-            prefix_lens,
+        entries = _align_qsa_checkpoint_rows(
+            [row[entry_idx] for row in row_caches], prefix_lens, policy, indexer_dtype
         )
+        if entries is None:
+            return None, 0
+        merged = _merge_exact_cache_entries(entries, prefix_lens)
         if merged is None:
             if len(row_caches) != 1:
                 return None, 0
             # A single request needs no batch conversion. Preserve custom
             # checkpoint state when its cache has no multi-row merge.
-            merged = row_caches[0][entry_idx]
+            merged = entries[0]
         out.append(merged)
         eval_targets: List[mx.array] = []
         _collect_mx_arrays(merged.state, eval_targets)

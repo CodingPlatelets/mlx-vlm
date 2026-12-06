@@ -10,13 +10,21 @@ import mlx.nn as nn
 from mlx.utils import tree_reduce
 
 from .. import _generation_stream
+from ..kv_quant import (
+    DEFAULT_KV_GROUP_SIZE,
+    DEFAULT_QUANTIZED_KV_START,
+    NVFP4_SCHEME,
+    UNIFORM_SCHEME as DEFAULT_KV_QUANT_SCHEME,
+)
 from ..kv_quant import from_legacy as kv_quant_from_legacy
+from ..kv_quant import (
+    kv_bits_for_model,
+    kv_quant_scheme_from_env,
+    normalize_kv_options,
+    resolve_qsa_indexer_kv_dtype,
+)
 from ..models import cache
 from ..turboquant import HybridQuantKVCache, TurboQuantKVCache, turboquant_enabled
-
-DEFAULT_KV_GROUP_SIZE = 64
-DEFAULT_KV_QUANT_SCHEME = "uniform"
-DEFAULT_QUANTIZED_KV_START = 5000
 
 logger = logging.getLogger("mlx_vlm.generate")
 
@@ -157,6 +165,51 @@ def _chunked_prefill_enabled(
     return draft_model is None
 
 
+def generation_kv_options(
+    model,
+    kv_bits,
+    kv_quant_scheme,
+    kv_group_size,
+    quantized_kv_start,
+    qsa_indexer_kv_dtype,
+):
+    lm = getattr(model, "language_model", model)
+    qsa_model = getattr(lm, "supports_nvfp4_kv_cache", False) is True
+    if kv_quant_scheme is None:
+        kv_quant_scheme = (
+            getattr(lm, "_qsa_kv_quant_scheme", None) if qsa_model else None
+        ) or kv_quant_scheme_from_env()
+    if kv_quant_scheme == NVFP4_SCHEME and not qsa_model:
+        raise ValueError("NVFP4 KV cache requires a Qwen4 QSA language model")
+    if qsa_indexer_kv_dtype is None and qsa_model:
+        qsa_indexer_kv_dtype = getattr(lm, "_qsa_indexer_kv_dtype", None)
+    bits, scheme, group_size, start = normalize_kv_options(
+        kv_bits_for_model(model, kv_bits),
+        kv_quant_scheme,
+        kv_group_size,
+        quantized_kv_start,
+    )
+    return (
+        bits,
+        scheme,
+        group_size,
+        start,
+        resolve_qsa_indexer_kv_dtype(qsa_indexer_kv_dtype),
+    )
+
+
+def make_generation_prompt_cache(
+    model, max_kv_size=None, *, kv_quant_scheme, qsa_indexer_kv_dtype
+):
+    lm = getattr(model, "language_model", model)
+    if getattr(lm, "supports_nvfp4_kv_cache", False) is True:
+        return lm.make_cache(
+            kv_quant_scheme=kv_quant_scheme,
+            qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
+        )
+    return cache.make_prompt_cache(lm, max_kv_size=max_kv_size)
+
+
 def maybe_quantize_kv_cache(
     prompt_cache,
     quantized_kv_start,
@@ -168,9 +221,6 @@ def maybe_quantize_kv_cache(
     kv_key_scheme: Optional[str] = None,
     kv_value_scheme: Optional[str] = None,
 ):
-    if kv_bits is None:
-        return
-
     policy = kv_quant_from_legacy(
         kv_bits,
         kv_quant_scheme,
@@ -180,7 +230,19 @@ def maybe_quantize_kv_cache(
         kv_key_scheme,
         kv_value_scheme,
     )
-    if policy is not None and not policy.is_homogeneous:
+    if policy is None:
+        return
+
+    if policy.is_nvfp4:
+        for index, layer_cache in enumerate(prompt_cache):
+            if getattr(layer_cache, "mode", None) == NVFP4_SCHEME:
+                continue
+            to_nvfp4 = getattr(layer_cache, "to_nvfp4", None)
+            if callable(to_nvfp4):
+                prompt_cache[index] = to_nvfp4()
+        return
+
+    if not policy.is_homogeneous:
 
         def hybridize(entry):
             if isinstance(entry, (HybridQuantKVCache, cache.RotatingKVCache)):
@@ -335,12 +397,21 @@ class PromptCacheState:
         self.cache: Optional[List[Any]] = None
         self.token_ids: Optional[List[int]] = None
         self.video_timing: tuple[float, ...] = ()
+        self.cache_identity: Optional[str] = None
 
     def find_prefix_length(
-        self, new_ids: list, *, video_timing: tuple[float, ...] = ()
+        self,
+        new_ids: list,
+        *,
+        video_timing: tuple[float, ...] = (),
+        cache_identity: Optional[str] = None,
     ) -> int:
         """Return the matching token prefix when video timing also agrees."""
-        if self.token_ids is None or self.video_timing != video_timing:
+        if (
+            self.token_ids is None
+            or self.video_timing != video_timing
+            or self.cache_identity != cache_identity
+        ):
             return 0
         max_len = min(len(self.token_ids), len(new_ids))
         for i in range(max_len):
@@ -349,9 +420,15 @@ class PromptCacheState:
         return max_len
 
     def update(
-        self, token_ids: list, kv_cache: list, *, video_timing: tuple[float, ...] = ()
+        self,
+        token_ids: list,
+        kv_cache: list,
+        *,
+        video_timing: tuple[float, ...] = (),
+        cache_identity: Optional[str] = None,
     ):
         """Store the full token sequence and corresponding KV cache."""
         self.token_ids = list(token_ids)
         self.cache = kv_cache
         self.video_timing = video_timing
+        self.cache_identity = cache_identity

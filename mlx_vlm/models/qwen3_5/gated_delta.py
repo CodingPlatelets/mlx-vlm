@@ -540,20 +540,38 @@ def gated_delta_update(
     cache=None,
     cache_index: int = 1,
 ):
+    g, beta = _compute_g_beta(A_log, a, b, dt_bias)
+    return gated_delta_update_prepared(
+        q, k, v, g, beta, state, mask, use_kernel, state_steps, cache, cache_index
+    )
+
+
+def gated_delta_update_prepared(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state: Optional[mx.array] = None,
+    mask: Optional[mx.array] = None,
+    use_kernel: bool = True,
+    state_steps: Optional[int] = None,
+    cache=None,
+    cache_index: int = 1,
+):
+    """Update GDN state with linear-space decay and sigmoid beta."""
     if cache is not None:
         if state is not None or state_steps is not None:
             raise ValueError("The cache owns recurrent state and history retention.")
         return cache.update_recurrent(
             cache_index,
             q.shape[1],
-            lambda initial, steps: gated_delta_update(
+            lambda initial, steps: gated_delta_update_prepared(
                 q,
                 k,
                 v,
-                a,
-                b,
-                A_log,
-                dt_bias,
+                g,
+                beta,
                 state=(
                     initial
                     if initial is None or initial.shape[0] == q.shape[0]
@@ -564,27 +582,41 @@ def gated_delta_update(
                 state_steps=steps,
             ),
         )
-    if state_steps is not None:
-        return gated_delta_update_with_states(
-            q,
-            k,
-            v,
-            a,
-            b,
-            A_log,
-            dt_bias,
-            state,
-            mask,
-            use_kernel=use_kernel,
-            state_steps=state_steps,
-        )
-    g, beta = _compute_g_beta(A_log, a, b, dt_bias)
+    metal = use_kernel and mx.default_device() == mx.gpu and mx.metal.is_available()
+    native = getattr(mx.fast, "gated_delta_update", None)
+    if (
+        metal
+        and native is not None
+        and mask is None
+        and g.ndim == 3
+        and state_steps in (None, 0)
+        and q.shape[2:] == k.shape[2:] == (16, 128)
+        and v.shape[2:] == (32, 128)
+        and q.dtype == k.dtype == v.dtype
+        and (state is None or state.dtype == mx.float32)
+    ):
+        # MLX accepts gamma = exp(-exp(A_log) * softplus(a + dt_bias)),
+        # and widens both gamma and the already-sigmoided beta to fp32.
+        # It uses chunked prefill and keeps the sequential C=1 decode path.
+        output, final_state = native(q, k, v, g, beta, state)
+        if state_steps == 0:
+            history = mx.zeros(
+                (q.shape[0], 0, *final_state.shape[1:]), dtype=final_state.dtype
+            )
+            return output, final_state, history
+        return output, final_state
+
     if state is None:
         B, _, _Hk, Dk = q.shape
         Hv, Dv = v.shape[-2:]
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
 
-    if not use_kernel or mx.default_device() != mx.gpu or not mx.metal.is_available():
+    if state_steps is not None:
+        return _gated_delta_prepared_with_states(
+            q, k, v, g, beta, state, mask, metal, state_steps
+        )
+
+    if not metal:
         # Prefill (T>1) with scalar gating: use the chunked parallel scan, which
         # is ~20x faster than the per-token loop on backends without a fused
         # kernel (e.g. CUDA). Decode (T==1) and vectorized gating fall back to
@@ -751,21 +783,19 @@ def gated_delta_update_with_states(
     use_kernel: bool = True,
     state_steps: Optional[int] = None,
 ):
-    g, beta = _compute_g_beta(A_log, a, b, dt_bias)
+    return gated_delta_update(
+        q, k, v, a, b, A_log, dt_bias, state, mask, use_kernel,
+        state_steps=q.shape[1] if state_steps is None else state_steps,
+    )
+
+
+def _gated_delta_prepared_with_states(q, k, v, g, beta, state, mask, metal, state_steps):
     B, T, Hk, Dk = k.shape
-    state_steps = T if state_steps is None else int(state_steps)
+    state_steps = int(state_steps)
     if not 0 <= state_steps <= T:
         raise ValueError("state_steps must be between zero and the sequence length.")
-    if state is None:
-        Hv, Dv = v.shape[-2:]
-        state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
 
-    if (
-        g.ndim != 3
-        or not use_kernel
-        or mx.default_device() != mx.gpu
-        or not mx.metal.is_available()
-    ):
+    if g.ndim != 3 or not metal:
         return _gated_delta_with_states_ops(q, k, v, g, beta, state, mask, state_steps)
 
     Hv, Dv = v.shape[2:]

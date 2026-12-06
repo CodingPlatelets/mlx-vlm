@@ -19,7 +19,7 @@ from tqdm import tqdm
 from .. import apc as _apc
 from .._generation_stream import on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
-from ..kv_quant import kv_bits_for_model
+from ..kv_quant import NVFP4_SCHEME, apc_quant_config, qsa_cache_identity
 from ..models import cache
 from ..prompt_utils import apply_chat_template
 from ..sample_utils import (
@@ -53,7 +53,9 @@ from .common import (
     DEFAULT_REPETITION_CONTEXT_SIZE,
     _chunked_prefill_enabled,
     _default_prefill_step_size_for_offload,
+    generation_kv_options,
     generation_stream,
+    make_generation_prompt_cache,
     maybe_quantize_kv_cache,
     resolve_sampling_defaults,
     wired_limit,
@@ -199,9 +201,9 @@ def generate_step(
     kv_value_bits: Optional[float] = None,
     kv_key_scheme: Optional[str] = None,
     kv_value_scheme: Optional[str] = None,
-    kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
-    kv_quant_scheme: str = DEFAULT_KV_QUANT_SCHEME,
-    quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+    kv_group_size: Optional[int] = None,
+    kv_quant_scheme: Optional[str] = None,
+    quantized_kv_start: Optional[int] = None,
     sampler: Optional[Callable[[mx.array], mx.array]] = None,
     logits_processors: Optional[List[Callable[[mx.array, mx.array], mx.array]]] = None,
     prefill_step_size: Optional[int] = DEFAULT_PREFILL_STEP_SIZE,
@@ -213,6 +215,7 @@ def generate_step(
     prompt_cache_checkpoint_lengths: Optional[List[int]] = None,
     seed: Optional[int] = None,
     verbose: bool = False,
+    qsa_indexer_kv_dtype: Optional[str] = None,
     **kwargs,
 ) -> Generator[Tuple[mx.array, mx.array], None, None]:
     """
@@ -252,6 +255,7 @@ def generate_step(
         kv_group_size (int): Group size for uniform KV cache quantization.
         kv_quant_scheme (str): KV cache quantization backend.
         quantized_kv_start (int): Start index for quantized KV cache.
+        qsa_indexer_kv_dtype (str, optional): Qwen4's pooled indexer key dtype.
         sampler (Callable[mx.array, mx.array], optional): A sampler for sampling a
           token from a vector of log probabilities.
         logits_processors (List[Callable[[mx.array, mx.array], mx.array]], optional):
@@ -275,11 +279,25 @@ def generate_step(
           one token and a vector of log probabilities.
     """
 
+    (
+        kv_bits,
+        kv_quant_scheme,
+        kv_group_size,
+        quantized_kv_start,
+        qsa_indexer_kv_dtype,
+    ) = generation_kv_options(
+        model,
+        kv_bits,
+        kv_quant_scheme,
+        kv_group_size,
+        quantized_kv_start,
+        qsa_indexer_kv_dtype,
+    )
     quantize_cache_fn = functools.partial(
         _generate_module_override("maybe_quantize_kv_cache", maybe_quantize_kv_cache),
         quantized_kv_start=quantized_kv_start,
         kv_group_size=kv_group_size,
-        kv_bits=kv_bits_for_model(model, kv_bits),
+        kv_bits=kv_bits,
         kv_quant_scheme=kv_quant_scheme,
         kv_key_bits=kv_key_bits,
         kv_value_bits=kv_value_bits,
@@ -345,10 +363,14 @@ def generate_step(
 
     # Create the KV cache for generation
     if prompt_cache is None:
-        prompt_cache = cache.make_prompt_cache(
-            model.language_model,
+        prompt_cache = make_generation_prompt_cache(
+            model,
             max_kv_size=max_kv_size,
+            kv_quant_scheme=kv_quant_scheme,
+            qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
         )
+    if kv_quant_scheme == NVFP4_SCHEME:
+        quantize_cache_fn(prompt_cache)
 
     # Speculative decoding setup
     last_outputs = None
@@ -358,6 +380,9 @@ def generate_step(
         from ..speculative.drafters import validate_drafter_compatibility
 
         validate_drafter_compatibility(model, draft_model, draft_kind)
+        configure_qsa_cache = getattr(draft_model, "configure_qsa_cache", None)
+        if callable(configure_qsa_cache):
+            configure_qsa_cache(kv_quant_scheme, qsa_indexer_kv_dtype)
         speculative_prefill_capture_kwargs = speculative_prefill_kwargs(
             draft_kind, draft_model
         )
@@ -397,7 +422,8 @@ def generate_step(
             for processor in processors:
                 logits = processor(tokens, logits)
 
-            quantize_cache_fn(prompt_cache)
+            if kv_quant_scheme != NVFP4_SCHEME:
+                quantize_cache_fn(prompt_cache)
 
             logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             y = _sample_with_positions(
@@ -515,7 +541,8 @@ def generate_step(
                     )
                     speculative_prefill.append(chunk_output)
                     del chunk_output
-                    quantize_cache_fn(prompt_cache)
+                    if kv_quant_scheme != NVFP4_SCHEME:
+                        quantize_cache_fn(prompt_cache)
                     mx.eval([c.state for c in prompt_cache])
                     processed_tokens += n_to_process
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
@@ -906,10 +933,11 @@ def _make_cache(
     kv_value_bits=None,
     kv_key_scheme=None,
     kv_value_scheme=None,
-    kv_group_size=64,
-    kv_quant_scheme=DEFAULT_KV_QUANT_SCHEME,
+    kv_group_size=None,
+    kv_quant_scheme=None,
     quantized_kv_start=0,
     prefill_length=0,
+    qsa_indexer_kv_dtype=None,
 ):
     """
     Convert a list of regular caches into their corresponding
@@ -922,12 +950,25 @@ def _make_cache(
     *kv_quant_scheme* selects the quantization backend:
     - ``"uniform"`` → ``BatchQuantizedKVCache`` (``mx.quantize``)
     - ``"turboquant"`` or fractional *kv_bits* → ``BatchTurboQuantKVCache``
+    - ``"nvfp4"`` → ``BatchQSANVFP4KVCache`` on Qwen4 QSA layers
 
     Model-specific ``to_batch()`` conversions preserve auxiliary cache state.
-    Quantized continuous batching with these caches raises
-    ``NotImplementedError``.
+    Qwen4 QSA implements uniform and NVFP4 continuous batching.
     """
-    kv_bits = kv_bits_for_model(model, kv_bits)
+    (
+        kv_bits,
+        kv_quant_scheme,
+        kv_group_size,
+        quantized_kv_start,
+        qsa_indexer_kv_dtype,
+    ) = generation_kv_options(
+        model,
+        kv_bits,
+        kv_quant_scheme,
+        kv_group_size,
+        quantized_kv_start,
+        qsa_indexer_kv_dtype,
+    )
     _batch_policy = kv_quant_from_legacy(
         kv_bits,
         kv_quant_scheme,
@@ -945,6 +986,8 @@ def _make_cache(
         )
 
     use_turbo = kv_bits is not None and turboquant_enabled(kv_bits, kv_quant_scheme)
+    lm = getattr(model, "language_model", model)
+    use_qsa = getattr(lm, "supports_nvfp4_kv_cache", False) is True
 
     defer_turbo = (
         use_turbo and quantized_kv_start > 0 and prefill_length < quantized_kv_start
@@ -965,6 +1008,13 @@ def _make_cache(
         # Caches that ship their own batch-conversion (e.g. MiniMax M3 sparse
         # index-key side cache) know how to build the correct batch cache.
         if hasattr(c, "to_batch"):
+            if use_qsa and kv_quant_scheme == NVFP4_SCHEME:
+                return c.to_batch(left_padding)
+            if use_qsa and kv_bits is not None and quantize and not use_turbo:
+                if getattr(c, "preserve_auxiliary_kv_state", False):
+                    return c.to_quantized(
+                        group_size=kv_group_size, bits=int(kv_bits)
+                    ).to_batch(left_padding)
             if kv_bits is not None and quantize:
                 raise NotImplementedError(
                     f"{type(c).__name__} does not support quantized continuous "
@@ -1002,8 +1052,12 @@ def _make_cache(
         else:
             raise ValueError(f"{type(c)} does not yet support batching")
 
-    if hasattr(model, "make_cache"):
-        model_cache = model.make_cache()
+    if use_qsa or hasattr(model, "make_cache"):
+        model_cache = make_generation_prompt_cache(
+            model,
+            kv_quant_scheme=kv_quant_scheme,
+            qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
+        )
         n = len(model_cache)
         return [
             to_batch_cache(c, quantize=cache.should_quantize_kv_layer(i, n))
@@ -1990,8 +2044,8 @@ class PromptProcessingBatch:
         kv_value_bits=None,
         kv_key_scheme=None,
         kv_value_scheme=None,
-        kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
-        kv_quant_scheme: str = DEFAULT_KV_QUANT_SCHEME,
+        kv_group_size: Optional[int] = None,
+        kv_quant_scheme: Optional[str] = None,
         quantized_kv_start: int = 0,
         warm_cache: Optional[List[Any]] = None,
         apc_meta: Optional[List[dict]] = None,
@@ -2004,7 +2058,22 @@ class PromptProcessingBatch:
         draft_kind: Optional[str] = None,
         draft_block_size: Optional[int] = None,
         greedy_sampling: bool = False,
+        qsa_indexer_kv_dtype: Optional[str] = None,
     ):
+        (
+            kv_bits,
+            kv_quant_scheme,
+            kv_group_size,
+            quantized_kv_start,
+            qsa_indexer_kv_dtype,
+        ) = generation_kv_options(
+            model,
+            kv_bits,
+            kv_quant_scheme,
+            kv_group_size,
+            quantized_kv_start,
+            qsa_indexer_kv_dtype,
+        )
         self.model = model
         self.uids = uids
         self._prompt_uids = list(uids)
@@ -2106,6 +2175,7 @@ class PromptProcessingBatch:
                     kv_quant_scheme=kv_quant_scheme,
                     quantized_kv_start=quantized_kv_start,
                     prefill_length=max_length,
+                    qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
                 ),
             )
         elif (
@@ -2114,7 +2184,11 @@ class PromptProcessingBatch:
             and kv_bits is None
             and hasattr(model, "make_cache")
         ):
-            self.prompt_cache = cache.make_prompt_cache(model)
+            self.prompt_cache = make_generation_prompt_cache(
+                model,
+                kv_quant_scheme=kv_quant_scheme,
+                qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
+            )
         else:
             self.prompt_cache = _make_cache(
                 model,
@@ -2128,6 +2202,7 @@ class PromptProcessingBatch:
                 kv_quant_scheme=kv_quant_scheme,
                 quantized_kv_start=quantized_kv_start,
                 prefill_length=max_length,
+                qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
             )
 
         # Declare per-row right-padding on each cache so finalize() can roll
@@ -2398,8 +2473,10 @@ class PromptProcessingBatch:
             **self._speculative_prefill.kwargs,
             "logits_to_keep": 1,
         }
+        with mx.stream(mx.cpu):
+            chunk_input_ids = self._input_ids[:, :n]
         output = self.model(
-            self._input_ids[:, :n],
+            chunk_input_ids,
             cache=self.prompt_cache,
             inputs_embeds=self._inputs_embeds[:, :n],
             n_to_process=n,
@@ -2433,12 +2510,14 @@ class PromptProcessingBatch:
             )
         self._store_apc_exact_checkpoints()
         self._inputs_embeds = self._inputs_embeds[:, n:]
-        self._input_ids = self._input_ids[:, n:]
+        with mx.stream(mx.cpu):
+            self._input_ids = self._input_ids[:, n:]
         for k in self._prompt_length_aware_keys:
             self._prompt_kwargs[k] = _slice_sequence_aligned_prompt_kwarg(
                 k, self._prompt_kwargs[k], start=n
             )
-        mx.clear_cache()
+        if mx.get_cache_memory() > 4 * 1024**3:
+            mx.clear_cache()
         return n
 
     def record_prompt_time(self, elapsed_s: float) -> None:
@@ -2776,9 +2855,9 @@ class BatchGenerator:
         kv_value_bits=None,
         kv_key_scheme=None,
         kv_value_scheme=None,
-        kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
-        kv_quant_scheme: str = DEFAULT_KV_QUANT_SCHEME,
-        quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+        kv_group_size: Optional[int] = None,
+        kv_quant_scheme: Optional[str] = None,
+        quantized_kv_start: Optional[int] = None,
         compute_logprobs: bool = True,
         top_logprobs_k: int = 0,
         logits_processors: Optional[
@@ -2791,22 +2870,45 @@ class BatchGenerator:
         draft_block_size: Optional[int] = None,
         greedy_sampling: bool = False,
         manage_wired_limit: bool = True,
+        qsa_indexer_kv_dtype: Optional[str] = None,
     ):
         self.model = model
         self.max_tokens = max_tokens
         self.processor = processor
-        self.kv_bits = kv_bits_for_model(model, kv_bits)
+        (
+            self.kv_bits,
+            self.kv_quant_scheme,
+            self.kv_group_size,
+            self.quantized_kv_start,
+            self.qsa_indexer_kv_dtype,
+        ) = generation_kv_options(
+            model,
+            kv_bits,
+            kv_quant_scheme,
+            kv_group_size,
+            quantized_kv_start,
+            qsa_indexer_kv_dtype,
+        )
         self.kv_key_bits = kv_key_bits
         self.kv_value_bits = kv_value_bits
         self.kv_key_scheme = kv_key_scheme
         self.kv_value_scheme = kv_value_scheme
-        self.kv_group_size = kv_group_size
-        self.kv_quant_scheme = kv_quant_scheme
-        self.quantized_kv_start = quantized_kv_start
+        self._qsa_cache_identity = qsa_cache_identity(
+            self.kv_quant_scheme,
+            self.qsa_indexer_kv_dtype,
+            self.kv_bits,
+            self.kv_group_size,
+            self.quantized_kv_start,
+            kv_key_bits,
+            kv_value_bits,
+        )
         self.compute_logprobs = compute_logprobs
         self.top_logprobs_k = top_logprobs_k
         self.logits_processors = logits_processors or []
         self.draft_model = draft_model
+        configure_qsa_cache = getattr(draft_model, "configure_qsa_cache", None)
+        if callable(configure_qsa_cache):
+            configure_qsa_cache(self.kv_quant_scheme, self.qsa_indexer_kv_dtype)
         self.draft_kind = draft_kind
         self.draft_block_size = draft_block_size
         self.greedy_sampling = greedy_sampling or sampler is None
@@ -2887,6 +2989,7 @@ class BatchGenerator:
                 "second_per_grid_ts": _apc.video_timing_key(prompt_kwargs),
                 "embeddings": prompt_kwargs.get("inputs_embeds"),
                 "masks": prompt_kwargs.get("attention_mask"),
+                "qsa_cache": getattr(self, "_qsa_cache_identity", None),
             },
             model=getattr(self, "model", None),
             processor=getattr(self, "processor", None),
@@ -3027,6 +3130,14 @@ class BatchGenerator:
             )
             minimum = max(1, length // 2) if anchor is not None else 1
             limit = max(32, 2 * length)
+            model = getattr(self, "model", None)
+            if (
+                getattr(model, "supports_nvfp4_kv_cache", False) is True
+                and any(pick is not None for _, pick in candidates)
+            ):
+                # Qwen4 rebuilds Q>1 prefill caches from individual rows.
+                # Equal suffix lengths keep its rebuilt caches padding-free.
+                minimum = limit = length
             selected = []
             for item in candidates:
                 if minimum <= suffix(item) <= limit:
@@ -3165,7 +3276,15 @@ class BatchGenerator:
             getattr(self, "kv_key_scheme", None),
             getattr(self, "kv_value_scheme", None),
         )
-        _quant_cfg = _quant_policy.to_config() if _quant_policy is not None else None
+        _quant_cfg = apc_quant_config(
+            _quant_policy,
+            getattr(self, "qsa_indexer_kv_dtype", "bf16"),
+            qsa_kv_quant_scheme=(
+                self.kv_quant_scheme
+                if getattr(self.model, "supports_nvfp4_kv_cache", False) is True
+                else None
+            ),
+        )
         coordinator = getattr(self, "apc", None)
         if coordinator is not None:
             warm_cache, _ = coordinator._merge_and_release_cache_rows(
@@ -3175,7 +3294,13 @@ class BatchGenerator:
             )
         elif apc_mode == "exact":
             row_caches = [
-                p["warm_cache"] if p is not None else self.model.make_cache()
+                p["warm_cache"]
+                if p is not None
+                else make_generation_prompt_cache(
+                    self.model,
+                    kv_quant_scheme=self.kv_quant_scheme,
+                    qsa_indexer_kv_dtype=getattr(self, "qsa_indexer_kv_dtype", "bf16"),
+                )
                 for p in picks
             ]
             warm_cache, _ = _apc._merge_and_release_cache_rows(
@@ -3239,6 +3364,7 @@ class BatchGenerator:
             kv_value_scheme=getattr(self, "kv_value_scheme", None),
             kv_group_size=self.kv_group_size,
             kv_quant_scheme=self.kv_quant_scheme,
+            qsa_indexer_kv_dtype=getattr(self, "qsa_indexer_kv_dtype", "bf16"),
             quantized_kv_start=getattr(
                 self, "quantized_kv_start", DEFAULT_QUANTIZED_KV_START
             ),
@@ -3636,6 +3762,7 @@ class BatchGenerator:
                 kv_value_scheme=getattr(self, "kv_value_scheme", None),
                 kv_group_size=self.kv_group_size,
                 kv_quant_scheme=self.kv_quant_scheme,
+                qsa_indexer_kv_dtype=getattr(self, "qsa_indexer_kv_dtype", "bf16"),
                 quantized_kv_start=getattr(
                     self, "quantized_kv_start", DEFAULT_QUANTIZED_KV_START
                 ),
@@ -3697,6 +3824,8 @@ def batch_generate(
     group_by_shape: bool = True,
     track_image_sizes: bool = True,
     videos: Union[str, List[str], None] = None,
+    *,
+    qsa_indexer_kv_dtype: Optional[str] = None,
     **kwargs: Unpack[GenerateKwargs],
 ) -> BatchResponse:
     """
@@ -3725,6 +3854,7 @@ def batch_generate(
        group_by_shape (bool): If ``True``, group same-shaped images for efficient
           batch processing.
        track_image_sizes (bool): If ``True``, track and return original image sizes.
+       qsa_indexer_kv_dtype: Qwen4 QSA pooled indexer key dtype.
        kwargs: The remaining options get passed to :obj:`BatchGenerator`.
           See :obj:`BatchGenerator` for more details.
 
@@ -3834,6 +3964,8 @@ def batch_generate(
             group_max_tokens = max_tokens
 
         group_kwargs = dict(kwargs)
+        if qsa_indexer_kv_dtype is not None:
+            group_kwargs["qsa_indexer_kv_dtype"] = qsa_indexer_kv_dtype
         logits_processors = group_kwargs.get("logits_processors")
         if logits_processors is not None and isinstance(logits_processors, list):
             if not logits_processors or all(callable(p) for p in logits_processors):
