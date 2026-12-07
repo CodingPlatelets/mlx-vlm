@@ -10,6 +10,7 @@ from ..activations import swiglu
 from ..quantized_verifier import singleton_quantized_linear
 from ..qwen3_5.gated_delta import _compute_g_beta, gated_delta_update_prepared
 from ..qwen3_5.language import _qwen3_5_advance_lengths_info
+from .gdn_replay import VERIFY_TOKENS, replay_window
 
 
 def async_eval_stride():
@@ -383,9 +384,17 @@ def gated_delta_forward(layer, inputs, mask=None, cache=None, linears=None):
         v = v.reshape(batch, length, layer.num_v_heads, layer.head_v_dim)
         q, k = layer._normalize_qk(q, k)
         g, beta = _compute_g_beta(layer.A_log, a, b, layer.dt_bias)
-    output, _ = gated_delta_update_prepared(
-        q, k, v, g, beta, mask=mask, cache=cache, use_kernel=not layer.training
-    )
+    output = None
+    if (
+        cache is not None
+        and not layer.training
+        and length == cache.history_capacity == VERIFY_TOKENS
+    ):
+        output = cache.update_gdn_replay(q, k, v, g, beta, mask, replay_window())
+    if output is None:
+        output, _ = gated_delta_update_prepared(
+            q, k, v, g, beta, mask=mask, cache=cache, use_kernel=not layer.training
+        )
     if cache is not None and hasattr(cache, "advance"):
         cache.advance(length)
         _qwen3_5_advance_lengths_info(cache, length)

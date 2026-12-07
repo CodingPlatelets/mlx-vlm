@@ -1893,7 +1893,11 @@ class SpeculativeGenerationBatch:
         return responses
 
     def cache_states(self):
-        return [c.state for c in self.prompt_cache if hasattr(c, "state")]
+        return [
+            c.evaluation_state() if isinstance(c, cache.ArraysCache) else c.state
+            for c in self.prompt_cache
+            if isinstance(c, cache.ArraysCache) or hasattr(c, "state")
+        ]
 
     def _finish_reason(self, row: int, token: int) -> Optional[str]:
         if self.stop_criteria(token):

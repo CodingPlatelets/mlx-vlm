@@ -989,6 +989,8 @@ class RotatingKVCache(_BaseCache):
 class ArraysCache(_BaseCache):
     def memory_profile(self, token_count):
         size = cache_nbytes(self)
+        if self._gdn_replay is not None:
+            return CacheMemory(source_bytes=size, fixed_bytes=size)
         fixed = cache_nbytes(self.state)
         return CacheMemory(
             source_bytes=size,
@@ -1003,6 +1005,7 @@ class ArraysCache(_BaseCache):
         instance._lengths = None
         instance._lengths_advance = 0
         instance._speculation = None
+        instance._gdn_replay = None
         instance._speculation_generation = 0
         instance.metadata_revision = 0
         return instance
@@ -1040,7 +1043,9 @@ class ArraysCache(_BaseCache):
 
     @property
     def batch_size(self):
-        for c in self.cache:
+        if self._gdn_replay is not None:
+            return self._gdn_replay.batch_size
+        for c in self._cache:
             if c is not None:
                 return c.shape[0]
         if self._left_padding is not None:
@@ -1051,10 +1056,88 @@ class ArraysCache(_BaseCache):
             return 1
 
     def __setitem__(self, idx, value):
-        self.cache[idx] = value
+        if self._gdn_replay is not None and idx in (1, 1 - len(self._cache)):
+            if self._gdn_replay.pending:
+                raise RuntimeError("Cannot replace GDN state during verification.")
+            self._read_gdn_state()
+        self._cache[idx] = value
 
     def __getitem__(self, idx):
-        return self.cache[idx]
+        if self._gdn_replay is not None:
+            if idx in (1, 1 - len(self._cache)):
+                return self._read_gdn_state()
+            if isinstance(idx, slice):
+                return self.cache[idx]
+        return self._cache[idx]
+
+    @property
+    def cache(self):
+        if self._gdn_replay is not None:
+            state = self._read_gdn_state()
+            if self._gdn_replay is not None:
+                return [self._cache[0], state, *self._cache[2:]]
+        return self._cache
+
+    @cache.setter
+    def cache(self, value):
+        if self._gdn_replay is not None and self._gdn_replay.pending:
+            raise RuntimeError("Cannot replace cache state during GDN verification.")
+        self._cache = value
+        self._gdn_replay = None
+
+    def evaluation_state(self):
+        """Return backing arrays for scheduling without taking a cache snapshot."""
+        if self._gdn_replay is None:
+            return self._cache
+        return (*self._cache, *self._gdn_replay.arrays)
+
+    def _read_gdn_state(self):
+        replay = self._gdn_replay
+        state = replay.materialize()
+        if replay.pending:
+            return replay.preview()
+        self._gdn_replay = None
+        self._cache[1] = state
+        if self._speculation is not None:
+            self._speculation["initial_state"][1] = state
+        return state
+
+    def update_gdn_replay(self, q, k, v, g, beta, mask, window):
+        """Try a complete four-token verification in the GDN replay slot."""
+        from .qwen4_exp.gdn_replay import (
+            VERIFY_TOKENS,
+            GDNReplay,
+            supports_replay,
+        )
+
+        if (
+            window is None
+            or q.shape[1] != VERIFY_TOKENS
+            or self.history_capacity != VERIFY_TOKENS
+            or self._recorded_length(1)
+            or not supports_replay(q, k, v, g, beta, mask)
+        ):
+            return None
+        replay = self._gdn_replay
+        initial = self._cache[1]
+        was_empty = replay is None and initial is None
+        if replay is not None and not replay.compatible(q, v, window):
+            initial = self._read_gdn_state()
+            replay = None
+        if replay is None:
+            batch, _, hv, dv = v.shape
+            shape = (batch, hv, dv, k.shape[-1])
+            if initial is None:
+                initial = mx.zeros(shape, dtype=mx.float32)
+            elif initial.dtype != mx.float32 or initial.shape != shape:
+                return None
+            replay = GDNReplay(initial, window)
+        output = replay.verify(q, k, v, g, beta, mask)
+        self._gdn_replay = replay
+        self._cache[1] = None
+        self._speculation["initial_state"][1] = None
+        self._speculation["records"][1] = ("replay", was_empty)
+        return output
 
     @property
     def is_speculating(self):
@@ -1072,6 +1155,8 @@ class ArraysCache(_BaseCache):
             return 0
         if record[0] == "window":
             return record[1].shape[1] - record[2]
+        if record[0] == "replay":
+            return self.history_capacity
         return 1 if record[1] is None else record[1].shape[1] + 1
 
     def update_recurrent(self, index, length, update):
@@ -1090,7 +1175,7 @@ class ArraysCache(_BaseCache):
             state_steps = length - 1 if length > 1 else None
         else:
             state_steps = None
-        result = update(self.cache[index], state_steps)
+        result = update(self[index], state_steps)
         output, state = result[:2]
         if self.history_capacity:
             intermediate = result[2] if len(result) > 2 else None
@@ -1099,7 +1184,7 @@ class ArraysCache(_BaseCache):
                     "Recurrent update did not return the requested history."
                 )
             self.record_speculative_states(index, intermediate, state)
-        self.cache[index] = state
+        self[index] = state
         return output, state
 
     def update_window(self, index, source, width, *, lengths=None):
@@ -1116,7 +1201,7 @@ class ArraysCache(_BaseCache):
             positions = mx.clip(lengths, 0, length)[:, None] + mx.arange(width)
             positions = positions.reshape(*positions.shape, *([1] * (source.ndim - 2)))
             state = mx.take_along_axis(source, positions, axis=1)
-        self.cache[index] = state
+        self._cache[index] = state
         return state
 
     def start_speculation(self, length: int) -> int:
@@ -1130,11 +1215,13 @@ class ArraysCache(_BaseCache):
         length = int(length)
         if length < 1:
             raise ValueError("Speculative cache length must be positive.")
+        if self._gdn_replay is not None and self._gdn_replay.pending:
+            raise RuntimeError("A GDN replay transaction is already active.")
         self._speculation_generation += 1
         self._speculation = {
             "generation": self._speculation_generation,
             "length": length,
-            "initial_state": list(self.cache),
+            "initial_state": list(self._cache),
             "initial_metadata": (
                 self._left_padding,
                 self._left_padding_advance,
@@ -1295,7 +1382,7 @@ class ArraysCache(_BaseCache):
         initial_state = transaction["initial_state"]
         missing = [
             index
-            for index, (initial, current) in enumerate(zip(initial_state, self.cache))
+            for index, (initial, current) in enumerate(zip(initial_state, self._cache))
             if initial is not current and index not in records
         ]
         if missing:
@@ -1311,18 +1398,26 @@ class ArraysCache(_BaseCache):
         """Keep a per-row prefix of the active speculative block."""
         transaction, lengths = self.validate_speculation(lengths, generation)
         total = transaction["length"]
+        keep_any = any(lengths)
 
         initial_state = transaction["initial_state"]
         for index, record in transaction["records"].items():
             if record[0] == "states":
-                self.cache[index] = self._select_speculative_states(
+                self._cache[index] = self._select_speculative_states(
                     record,
                     initial_state[index],
                     lengths,
                     total,
                 )
+            elif record[0] == "replay":
+                if keep_any:
+                    self._gdn_replay.commit(lengths)
+                else:
+                    self._gdn_replay.abort()
             else:
-                self.cache[index] = self._select_speculative_window(record, lengths)
+                self._cache[index] = self._select_speculative_window(record, lengths)
+        if not keep_any and self._gdn_replay is not None:
+            self._finish_gdn_rollback(initial_state, transaction["records"].get(1))
         self._restore_speculative_metadata(
             lengths,
             transaction["initial_metadata"],
@@ -1336,7 +1431,11 @@ class ArraysCache(_BaseCache):
             return
         if generation is not None and generation != transaction["generation"]:
             raise RuntimeError("Attempted to abort a stale cache transaction.")
-        self.cache = transaction["initial_state"]
+        initial_state = transaction["initial_state"]
+        if self._gdn_replay is not None:
+            self._gdn_replay.abort()
+            self._finish_gdn_rollback(initial_state, transaction["records"].get(1))
+        self._cache = initial_state
         (
             self._left_padding,
             self._left_padding_advance,
@@ -1345,6 +1444,22 @@ class ArraysCache(_BaseCache):
         ) = transaction["initial_metadata"]
         self._invalidate_derived_metadata()
         self._speculation = None
+
+    def _finish_gdn_rollback(self, initial_state, record):
+        was_empty = record is not None and record[0] == "replay" and record[1]
+        state = None if was_empty else self._gdn_replay.materialize()
+        self._gdn_replay = None
+        self._cache[1] = initial_state[1] = state
+
+    def trim(self, n):
+        # A materialized recurrent cache cannot remove arbitrary past tokens.
+        # It participates in trimming only through the speculative transaction.
+        if self._gdn_replay is not None:
+            if self._gdn_replay.pending:
+                self._gdn_replay.materialize()
+            else:
+                self._read_gdn_state()
+        return 0
 
     @property
     def state(self):
@@ -1415,7 +1530,7 @@ class ArraysCache(_BaseCache):
 
     def extract(self, idx):
         cache = type(self)(len(self.cache))
-        cache.cache = [c[idx : idx + 1] for c in self.cache]
+        cache.cache = [None if c is None else c[idx : idx + 1] for c in self.cache]
         return cache
 
     def prepare(self, lengths=None, **kwargs):
@@ -1466,11 +1581,11 @@ class ArraysCache(_BaseCache):
         return cache
 
     def empty(self):
-        return all(state is None for state in self.cache)
+        return self._gdn_replay is None and all(state is None for state in self._cache)
 
     @property
     def nbytes(self):
-        arrays = {id(c): c for c in self.cache if isinstance(c, mx.array)}
+        arrays = {id(c): c for c in self.evaluation_state() if isinstance(c, mx.array)}
         if self._speculation is not None:
             for value in self._speculation["initial_state"]:
                 if isinstance(value, mx.array):

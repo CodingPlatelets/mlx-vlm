@@ -1308,7 +1308,11 @@ class LanguageModel(Qwen3_5LanguageModel):
         # Queue any lazy prefix-cache writes before the verifier appends to the
         # same backing buffers. This preserves dependency order without adding
         # a host synchronization point.
-        mx.async_eval([entry.state for entry in cache])
+        backing_arrays = [
+            entry.evaluation_state() if isinstance(entry, ArraysCache) else entry.state
+            for entry in cache
+        ]
+        mx.async_eval(backing_arrays)
         cache_entry = cache[self.model.fa_idx]
         cache_offset = getattr(cache_entry, "offset", 0)
         if isinstance(cache_offset, mx.array) and cache_offset.ndim > 0:

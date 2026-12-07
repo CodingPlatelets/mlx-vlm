@@ -1,0 +1,392 @@
+"""Metal and cache regression tests for Qwen4 MTP-3 GDN replay."""
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+
+from mlx_vlm.apc_adapters import CheckpointAdapter
+from mlx_vlm.generate.ar import SpeculativeGenerationBatch
+from mlx_vlm.models.qwen3_5 import gated_delta as gd
+from mlx_vlm.speculative import cache_kernels
+from mlx_vlm.speculative.cache_state import commit_speculative_round
+from mlx_vlm.tests.test_models import model_case, regression_config
+
+pytestmark = pytest.mark.skipif(
+    not mx.metal.is_available() or mx.default_device() != mx.gpu,
+    reason="Requires Metal",
+)
+
+_WINDOW = 16
+_VERIFY = 4
+
+
+def _unit(x):
+    return x * mx.rsqrt(mx.sum(mx.square(x), axis=-1, keepdims=True))
+
+
+def _inputs(batch, length=_VERIFY, shared_key=None):
+    q = _unit(mx.random.normal((batch, length, 16, 128))) * 128**-0.5
+    k = mx.random.normal(q.shape)
+    if shared_key is not None:
+        k = shared_key + k * 0.02
+    v = mx.random.normal((batch, length, 32, 128))
+    if shared_key is None:
+        g = mx.exp(-0.5 * mx.random.uniform(shape=v.shape[:-1]))
+        beta = mx.sigmoid(mx.random.normal(v.shape[:-1]))
+    else:
+        # Include near-identical keys and the hardest unit-decay, high-beta heads.
+        g = mx.broadcast_to(mx.array([1.0, 0.99, 0.5, 0.997] * 8), v.shape[:-1])
+        beta = mx.broadcast_to(mx.array([1.0, 0.99, 0.9, 0.7] * 8), v.shape[:-1])
+    return (
+        q.astype(mx.bfloat16),
+        _unit(k).astype(mx.bfloat16),
+        v.astype(mx.bfloat16),
+        g,
+        beta.astype(mx.bfloat16),
+    )
+
+
+def _assert_close(actual, expected, atol, *, context=""):
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    error = mx.max(
+        mx.abs(actual.astype(mx.float32) - expected.astype(mx.float32))
+    ).item()
+    assert error <= atol, f"{context}: max abs error {error} > {atol}"
+
+
+def _legacy(inputs, initial, lengths, mask=None):
+    y, final, history = gd.gated_delta_update_prepared(
+        *inputs, state=initial, mask=mask, state_steps=_VERIFY - 1
+    )
+    states = (initial, *(history[:, step] for step in range(_VERIFY - 1)), final)
+    committed = mx.concatenate(
+        [states[length][row : row + 1] for row, length in enumerate(lengths)],
+        axis=0,
+    )
+    return y, committed
+
+
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("correlated", [False, True])
+def test_replay_matches_snapshot_kernel_over_multiple_flushes(batch, correlated):
+    from mlx_vlm.models.qwen4_exp.gdn_replay import GDNReplay
+
+    mx.random.seed(114 + batch)
+    state = mx.random.normal((batch, 32, 128, 128)) * 0.075
+    replay = GDNReplay(state, window=_WINDOW)
+    shared_key = mx.random.normal((batch, 1, 16, 128)) if correlated else None
+    flushes = 0
+    filled_window = False
+    seen_lengths = set()
+    for step in range(32):
+        lengths = tuple(
+            4 if step < 3 else (step + row) % _VERIFY + 1 for row in range(batch)
+        )
+        seen_lengths.update(lengths)
+        # A masked token counts toward the cursor but leaves the GDN state alone.
+        mask = (
+            mx.array([[False, True, True, True]] + [[True] * 4] * (batch - 1))
+            if batch > 1 and step % 5 == 0
+            else None
+        )
+        inputs = _inputs(batch, shared_key=shared_key)
+        expected, next_state = _legacy(inputs, state, lengths, mask)
+        previous_checkpoints = tuple(row.checkpoint for row in replay._rows)
+        previous_lengths = tuple(replay.lengths)
+        flush_rows = tuple(n + _VERIFY > _WINDOW for n in previous_lengths)
+        filled_window |= max(previous_lengths) + _VERIFY == _WINDOW
+        y = replay.verify(*inputs, mask=mask)
+        _assert_close(y, expected, 2e-3, context=f"step {step}, retained {lengths}")
+        replay.commit(lengths)
+        if any(flush_rows):
+            flushes += 1
+        for b, (row, previous, flushed) in enumerate(
+            zip(replay._rows, previous_checkpoints, flush_rows)
+        ):
+            if flushed:
+                assert row.checkpoint is not previous
+                _assert_close(
+                    row.checkpoint,
+                    state[b : b + 1],
+                    5e-3,
+                    context=f"flush {step}, row {b}",
+                )
+            else:
+                assert row.checkpoint is previous
+        assert tuple(replay.lengths) == tuple(
+            kept if flushed else old + kept
+            for old, kept, flushed in zip(previous_lengths, lengths, flush_rows)
+        )
+        mx.eval(next_state)
+        state = next_state
+
+    assert flushes >= 3
+    assert filled_window, "The equality edge h + T == L was not exercised"
+    assert seen_lengths == {1, 2, 3, 4}
+    materialized = replay.materialize()
+    _assert_close(materialized, state, 5e-3, context="materialization")
+    assert tuple(replay.lengths) == (0,) * batch
+    if batch == 1:
+        assert replay.materialize() is materialized
+
+
+def test_fp16_replay_with_a_larger_window():
+    from mlx_vlm.models.qwen4_exp.gdn_replay import GDNReplay
+
+    mx.random.seed(83)
+    state = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+    replay = GDNReplay(state, window=20)
+    for retained in (4, 4, 4, 4, 4, 2):
+        q, k, v, g, beta = _inputs(1)
+        inputs = (
+            q.astype(mx.float16),
+            k.astype(mx.float16),
+            v.astype(mx.float16),
+            g,
+            beta,
+        )
+        y, state = _legacy(inputs, state, [retained])
+        _assert_close(replay.verify(*inputs), y, 2e-3)
+        replay.commit(retained)
+    assert replay.lengths == (2,)
+    _assert_close(replay.materialize(), state, 5e-3)
+
+
+def test_replay_preserves_records_for_odd_head_count():
+    from mlx_vlm.models.qwen4_exp.gdn_replay import GDNReplay
+
+    mx.random.seed(110)
+    state = mx.zeros((1, 1, 16, 32), dtype=mx.float32)
+    replay = GDNReplay(state)
+    for retained in (2, 1, 3, 4, 2):
+        q = (_unit(mx.random.normal((1, 4, 1, 32))) * 32**-0.5).astype(mx.bfloat16)
+        k = _unit(mx.random.normal(q.shape)).astype(mx.bfloat16)
+        v = mx.random.normal((1, 4, 1, 16)).astype(mx.bfloat16)
+        g = mx.full((1, 4, 1), 0.977)
+        beta = mx.full((1, 4, 1), 0.91, dtype=mx.bfloat16)
+        inputs = (q, k, v, g, beta)
+        y, state = _legacy(inputs, state, [retained])
+        _assert_close(replay.verify(*inputs), y, 2e-3)
+        replay.commit(retained)
+    _assert_close(replay.materialize(), state, 5e-3)
+
+
+@pytest.fixture
+def model(monkeypatch):
+    monkeypatch.setenv("MLX_GATED_DELTA_STAGED", "0")
+    monkeypatch.delenv("QWEN4_GDN_REPLAY_WINDOW", raising=False)
+    module, config = regression_config(
+        model_case("qwen4_exp"),
+        {
+            "text_config": {
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+            }
+        },
+    )
+    mx.random.seed(252)
+    lm = module.Model(config).language_model.eval()
+    lm.set_dtype(mx.bfloat16)
+    return lm
+
+
+def _forbid_state_selection(*args, **kwargs):
+    pytest.fail("Replay commit dispatched the legacy full-state selection kernel")
+
+
+def _round(model, caches, start, retained, batch=1):
+    tokens = mx.broadcast_to(mx.arange(start, start + _VERIFY)[None], (batch, _VERIFY))
+    hidden, _, tx = model.speculative_verify_hidden(tokens, caches)
+    mx.eval(hidden)
+    accepted = retained - 1 if isinstance(retained, int) else [n - 1 for n in retained]
+    commit_speculative_round(model, caches, tx, accepted, _VERIFY)
+    return hidden
+
+
+def _caches(model, monkeypatch, toggle, batch=1):
+    if toggle is None:
+        monkeypatch.delenv("QWEN4_GDN_REPLAY", raising=False)
+    else:
+        monkeypatch.setenv("QWEN4_GDN_REPLAY", toggle)
+    rows = []
+    for row in range(batch):
+        row_caches = model.make_cache()
+        model(mx.arange(1 + row, 8 + row)[None], cache=row_caches)
+        mx.eval([entry.state for entry in row_caches])
+        rows.append(row_caches)
+    if batch == 1:
+        return rows[0]
+    return [
+        entries[0].prefix_cache_merge(entries, [7] * batch) for entries in zip(*rows)
+    ]
+
+
+def _pending(cache):
+    replay = cache._gdn_replay
+    return (0,) * cache.batch_size if replay is None else tuple(replay.lengths)
+
+
+def test_model_verifier_toggle_and_ragged_commit(model, monkeypatch):
+    legacy = _caches(model, monkeypatch, "0", batch=3)
+    replay = _caches(model, monkeypatch, "1", batch=3)
+    generation = SimpleNamespace(prompt_cache=replay)
+    expected_pending = (0, 0, 0)
+    for step, retained in enumerate(([4, 2, 1], [1, 3, 4], [2, 1, 3], [4, 3, 2])):
+        monkeypatch.setenv("QWEN4_GDN_REPLAY", "0")
+        expected = _round(model, legacy, 10 + 4 * step, retained, batch=3)
+        with monkeypatch.context() as replay_env:
+            replay_env.setenv("QWEN4_GDN_REPLAY", "1")
+            replay_env.setattr(
+                cache_kernels, "select_temporal_states", _forbid_state_selection
+            )
+            actual = _round(model, replay, 10 + 4 * step, retained, batch=3)
+        expected_pending = tuple(
+            old + kept for old, kept in zip(expected_pending, retained)
+        )
+        mx.eval(SpeculativeGenerationBatch.cache_states(generation))
+        assert _pending(replay[0]) == expected_pending
+        assert _pending(legacy[0]) == (0, 0, 0)
+        _assert_close(actual, expected, 2e-3, context=f"model verifier step {step}")
+    _assert_close(replay[0][1], legacy[0][1], 5e-3)
+    _assert_close(replay[0][0], legacy[0][0], 0)
+
+
+@pytest.mark.parametrize(
+    "boundary", ["slot", "state", "snapshot", "filter", "extract", "merge", "trim"]
+)
+def test_cache_boundary_materializes_committed_replay(model, monkeypatch, boundary):
+    legacy = _caches(model, monkeypatch, "0")
+    _round(model, legacy, 10, 2)
+    expected_conv, expected = legacy[0].state
+    replay = _caches(model, monkeypatch, "1")
+    _round(model, replay, 10, 2)
+    cache = replay[0]
+    original_conv = cache[0]
+    assert _pending(cache) == (2,)
+
+    if boundary == "slot":
+        actual = cache[1]
+    elif boundary == "state":
+        actual = cache.state[1]
+    elif boundary == "snapshot":
+        adapter = CheckpointAdapter()
+        fragment = adapter.capture(cache, prefix_len=9)
+        restored = model.make_cache()[0]
+        adapter.restore(restored, fragment)
+        _assert_close(restored[0], expected_conv, 0)
+        actual = restored[1]
+    elif boundary == "filter":
+        cache.filter(mx.array([0]))
+        assert _pending(cache) == (0,)
+        actual = cache[1]
+    elif boundary == "extract":
+        extracted = cache.extract(0)
+        _assert_close(extracted[0], expected_conv, 0)
+        actual = extracted[1]
+    elif boundary == "merge":
+        merged = type(cache).merge([cache, legacy[0]])
+        _assert_close(merged[0], mx.concatenate([expected_conv] * 2), 0)
+        _assert_close(merged[1], mx.concatenate([expected] * 2), 5e-3)
+        actual = merged[1][:1]
+    else:
+        assert cache.trim(0) == 0
+        assert _pending(cache) == (0,)
+        actual = cache[1]
+
+    assert _pending(cache) == (0,)
+    _assert_close(actual, expected, 5e-3, context=boundary)
+    _assert_close(cache[0], expected_conv, 0)
+    if boundary != "filter":
+        assert cache[0] is original_conv
+
+
+@pytest.mark.parametrize("batch,length", [(1, 1), (1, 4), (1, 7), (3, 7)])
+def test_regular_forward_materializes_pending_replay(model, monkeypatch, batch, length):
+    retained = [2] if batch == 1 else [2, 1, 4]
+    legacy = _caches(model, monkeypatch, "0", batch=batch)
+    _round(model, legacy, 10, retained, batch=batch)
+    continuation = mx.broadcast_to(mx.arange(30, 30 + length)[None], (batch, length))
+    expected = model(continuation, cache=legacy).logits
+
+    replay = _caches(model, monkeypatch, "1", batch=batch)
+    _round(model, replay, 10, retained, batch=batch)
+    assert _pending(replay[0]) == tuple(retained)
+    actual = model(continuation, cache=replay).logits
+
+    assert _pending(replay[0]) == (0,) * batch
+    _assert_close(actual, expected, 1e-2, context=f"regular T={length}")
+    _assert_close(replay[0][1], legacy[0][1], 5e-3)
+    _assert_close(replay[0][0], legacy[0][0], 0)
+
+
+@pytest.mark.parametrize("operation", ["commit_zero", "abort"])
+@pytest.mark.parametrize("flush", [False, True])
+def test_zero_rollback_preserves_committed_prefix(model, monkeypatch, operation, flush):
+    if flush:
+        monkeypatch.setenv("QWEN4_GDN_REPLAY_WINDOW", "5")
+    legacy = _caches(model, monkeypatch, "0")
+    _round(model, legacy, 10, 2)
+    replay = _caches(model, monkeypatch, "1")
+    _round(model, replay, 10, 2)
+    assert _pending(replay[0]) == (2,)
+
+    hidden, _, tx = model.speculative_verify_hidden(mx.arange(20, 24)[None], replay)
+    mx.eval(hidden)
+    if operation == "abort":
+        tx.abort()
+    else:
+        tx.commit([0])
+
+    assert _pending(replay[0]) == (0,)
+    _assert_close(replay[0][1], legacy[0][1], 5e-3)
+    _assert_close(replay[0][0], legacy[0][0], 0)
+    assert replay[1].offset == legacy[1].offset
+
+
+def test_default_toggle_and_custom_window(model, monkeypatch):
+    monkeypatch.setenv("QWEN4_GDN_REPLAY_WINDOW", "5")
+    caches = _caches(model, monkeypatch, None)
+    _round(model, caches, 10, 2)
+    assert _pending(caches[0]) == (2,)
+    _round(model, caches, 20, 1)
+    assert _pending(caches[0]) == (1,)
+
+
+def test_toggle_off_materializes_replay_before_legacy_verify(model, monkeypatch):
+    replay = _caches(model, monkeypatch, "1")
+    _round(model, replay, 10, 2)
+    assert _pending(replay[0]) == (2,)
+
+    legacy = _caches(model, monkeypatch, "0")
+    _round(model, legacy, 10, 2)
+    expected = _round(model, legacy, 20, 1)
+    actual = _round(model, replay, 20, 1)
+
+    assert _pending(replay[0]) == (0,)
+    _assert_close(actual, expected, 2e-3)
+    _assert_close(replay[0][1], legacy[0][1], 5e-3)
+
+
+def test_state_read_during_verification_preserves_partial_commit(model, monkeypatch):
+    def verify(toggle):
+        caches = _caches(model, monkeypatch, toggle)
+        _round(model, caches, 10, 2)
+        hidden, _, tx = model.speculative_verify_hidden(mx.arange(20, 24)[None], caches)
+        mx.eval(hidden)
+        return caches, tx
+
+    legacy, legacy_transaction = verify("0")
+    replay, replay_transaction = verify("1")
+    assert _pending(replay[0]) == (2,)
+    _assert_close(replay[0].state[1], legacy[0].state[1], 5e-3)
+    assert _pending(replay[0]) == (0,)
+
+    legacy_transaction.commit([3])
+    replay_transaction.commit([3])
+    assert _pending(replay[0]) == (3,)
+    _assert_close(replay[0][1], legacy[0][1], 5e-3)
+    _assert_close(replay[0][0], legacy[0][0], 0)
