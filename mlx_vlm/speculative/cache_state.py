@@ -82,6 +82,34 @@ def iter_leaf_caches(caches: Iterable[Any]):
             yield cache
 
 
+def cache_rollback(cache):
+    """Capture pre-round state, using cursor-only rollback on append-only QSA."""
+    snapshot = getattr(cache, "speculative_rollback", None)
+    if callable(snapshot):
+        return snapshot()
+
+    def clone(value):
+        if isinstance(value, mx.array):
+            return mx.array(value)
+        if isinstance(value, dict):
+            return {key: clone(item) for key, item in value.items()}
+        if isinstance(value, (tuple, list)):
+            return type(value)(clone(item) for item in value)
+        return value
+
+    original = clone(cache.__dict__)
+
+    def restore():
+        generation = getattr(cache, "_speculation_generation", None)
+        cache.__dict__.clear()
+        cache.__dict__.update(original)
+        if generation is not None:
+            cache._speculation_generation = generation
+            cache._speculation = None
+
+    return restore
+
+
 class SpeculativeCacheTransaction:
     """A bounded transaction over temporal and append-only caches."""
 
@@ -90,13 +118,22 @@ class SpeculativeCacheTransaction:
         self.length = int(length)
         self._entries = entries
         self._positions = positions
-        self._index_positions = []
+        self._restore = []
         self._rotating = {}
+        self.after_commit = None
         self._active = True
 
     @property
     def active(self):
         return self._active
+
+    def _check_ownership(self):
+        if any(
+            getattr(cache, "_speculation_generation", generation) != generation
+            for cache, generation in self._entries
+        ):
+            self._finish()
+            raise RuntimeError("Attempted to use a stale cache transaction.")
 
     def validate(self, lengths) -> None:
         if not self._active:
@@ -115,37 +152,59 @@ class SpeculativeCacheTransaction:
     def commit(self, lengths) -> None:
         """Retain exactly these input positions, including append-only caches."""
         if isinstance(lengths, int):
-            batch = next((c.batch_size for c, _ in self._entries), 1)
+            batch = next(
+                (cache.batch_size for cache in self.caches if hasattr(cache, "batch_size")), 1
+            )
             lengths = [lengths] * batch
         elif isinstance(lengths, mx.array):
             lengths = lengths.reshape(-1).tolist()
         lengths = [int(value) for value in lengths]
         if not lengths or any(value < 0 or value > self.length for value in lengths):
             raise ValueError(f"Commit lengths must be between 0 and {self.length}.")
-        self.validate(lengths)
-        _trim_append_caches(self.caches, lengths, self.length, self)
-        for cache, generation in self._entries:
-            cache.commit_speculation(lengths, generation)
-        for transaction in self._rotating.values():
-            transaction.commit(lengths, self.length)
+        self._check_ownership()
+        try:
+            self.validate(lengths)
+            _trim_append_caches(self.caches, lengths, self.length, self)
+            for cache, generation in self._entries:
+                cache.commit_speculation(lengths, generation)
+            for transaction in self._rotating.values():
+                transaction.commit(lengths, self.length)
+            if self.after_commit is not None:
+                self.after_commit()
+        except BaseException:
+            self._restore_original()
+            raise
+        self._finish()
+
+    def _finish(self):
+        self._restore.clear()
         self._rotating.clear()
+        self.after_commit = None
         self._active = False
+
+    def _restore_original(self, restored=()):
+        try:
+            for cache, restore in reversed(self._restore):
+                if id(cache) not in restored:
+                    restore()
+        finally:
+            self._finish()
 
     def abort(self) -> None:
         if not self._active:
             return
-        for cache, generation in self._entries:
-            cache.abort_speculation(generation)
-        for transaction in self._rotating.values():
-            transaction.abort()
-        self._rotating.clear()
-        for cache, read_position, initial in self._positions.values():
-            advance = read_position() - initial
-            if advance > 0:
-                cache.trim(advance)
-        for trim_indexer, initial in self._index_positions:
-            trim_indexer(initial)
-        self._active = False
+        self._check_ownership()
+        restored = set()
+        try:
+            for cache, generation in self._entries:
+                cache.abort_speculation(generation)
+                restored.add(id(cache))
+        except BaseException:
+            self._restore_original()
+            raise
+        else:
+            # A successful native abort may materialize committed replay state.
+            self._restore_original(restored)
 
     def cache_advance(self, cache) -> Optional[int]:
         entry = self._positions.get(id(cache))
@@ -173,6 +232,7 @@ def start_speculative_cache(
     transaction = SpeculativeCacheTransaction(entries, positions, leaves, length)
     try:
         for cache in leaves:
+            transaction._restore.append((cache, cache_rollback(cache)))
             start = getattr(cache, "start_speculation", None)
             if callable(start) and (
                 cache_types is None or isinstance(cache, cache_types)
@@ -186,13 +246,6 @@ def start_speculative_cache(
                 read_position = _cache_position_reader(cache)
                 if read_position is not None and callable(getattr(cache, "trim", None)):
                     positions[id(cache)] = (cache, read_position, read_position())
-                # QSA appends raw indexer keys before the attention K/V update.
-                # A failed verification can advance only the indexer cursor.
-                trim_indexer = getattr(cache, "trim_indexer_to", None)
-                if callable(trim_indexer):
-                    transaction._index_positions.append(
-                        (trim_indexer, cache.index_offset)
-                    )
     except BaseException:
         transaction.abort()
         raise
@@ -249,8 +302,11 @@ def _trim_append_caches(caches, retained, block_size, transaction=None):
     has_ragged_tail = any(right_padding)
 
     actions = []
+    owned = set() if transaction is None else (
+        {id(cache) for cache, _ in transaction._entries} | transaction._rotating.keys()
+    )
     for cache in caches:
-        if transaction is not None and id(cache) in transaction._rotating:
+        if id(cache) in owned:
             continue
         if getattr(cache, "is_speculating", False):
             continue
@@ -296,6 +352,9 @@ def _trim_append_caches(caches, retained, block_size, transaction=None):
         actions.append((cache, trim_cache, cache_trim, right_trimmed))
 
     for cache, trim_cache, cache_trim, right_trimmed in actions:
+        if right_trimmed and hasattr(cache, "row_ends"):
+            cache.trim_right([cache_trim + tail for tail in right_padding])
+            continue
         if cache_trim > 0:
             trim_cache(cache_trim)
         if right_trimmed:

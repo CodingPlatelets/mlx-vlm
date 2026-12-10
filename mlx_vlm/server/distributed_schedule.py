@@ -167,6 +167,8 @@ class DistributedBatchScheduler:
                 item = self.pending.pop(request_id)
                 self.signatures.pop(request_id)
                 item.rqueue.put(RuntimeError("Distributed request cancelled"))
+                if getattr(item, "handle", None) is not None:
+                    generator._forget_request(item.handle)
         for _, rows in groups.values():
             cancelled.update(
                 uid

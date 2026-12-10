@@ -10,32 +10,40 @@ _DENSE_HEADER = r"""
 #include <metal_simdgroup>
 using namespace metal;
 
+template <typename T, int K, bool Tail>
+inline float4 verify_load4(const device T* row, int col) {
+    if (!Tail || col <= K - 4) {
+        using V = vec<T, 4>;
+        const device T* ptr = row + col;
+        if ((reinterpret_cast<ulong>(ptr) & (alignof(V) - 1)) == 0) {
+            return float4(*reinterpret_cast<const device V*>(ptr));
+        }
+        return float4(V(*reinterpret_cast<const device packed_vec<T, 4>*>(ptr)));
+    }
+    float4 values(0);
+    #pragma unroll
+    for (int n = 0; n < 4; ++n) {
+        if (col + n < K) values[n] = float(row[col + n]);
+    }
+    return values;
+}
+
 template <typename T, int K, int Rows, int TM, bool Tail>
 inline void verify_accumulate(
     const device T* x, const device T* weight, int col, int active,
     int outputs, thread float (&result)[Rows][TM]
 ) {
     constexpr int TN = 4;
-    float values[Rows][TN] = {};
+    float4 values[Rows];
     #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-        #pragma unroll
-        for (int n = 0; n < TN; ++n) {
-            if (r < active && (!Tail || col + n < K)) {
-                values[r][n] = static_cast<float>(x[r * K + col + n]);
-            }
-        }
+        values[r] = r < active ? verify_load4<T, K, Tail>(x + r * K, col) : float4(0);
     }
 
     #pragma unroll
     for (int m = 0; m < TM; ++m) {
         if (m < outputs) {
-            float weights[TN];
-            #pragma unroll
-            for (int n = 0; n < TN; ++n) {
-                weights[n] = (!Tail || col + n < K)
-                    ? static_cast<float>(weight[m * K + col + n]) : 0.0f;
-            }
+            float4 weights = verify_load4<T, K, Tail>(weight + m * K, col);
             #pragma unroll
             for (int r = 0; r < Rows; ++r) {
                 #pragma unroll
@@ -63,7 +71,7 @@ inline void verify_project(
     const int first_row = row_block * Rows;
     const int active = R % Rows == 0 ? Rows : min(Rows, R - first_row);
     const int outputs = O % TM == 0 ? TM : min(TM, O - first_output);
-    x += first_row * K;
+    x += size_t(first_row) * K;
     weight += size_t(first_output) * K;
     float result[Rows][TM] = {};
     int col = ((split_k ? simd_group * 32 : 0) + lane) * 4;
@@ -111,7 +119,7 @@ inline void verify_project(
             #pragma unroll
             for (int m = 0; m < TM; ++m) {
                 if (r < active && m < outputs) {
-                    out[(first_row + r) * O + first_output + m] =
+                    out[size_t(first_row + r) * O + first_output + m] =
                         static_cast<T>(result[r][m]);
                 }
             }
@@ -155,7 +163,7 @@ _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV = (
         name="exact_speculative_verify_switch_gemv",
         input_names=["x", "weight", "expert_indices"],
         output_names=["out"],
-        header="#include <metal_simdgroup>\nusing namespace metal;\n",
+        header=_DENSE_HEADER,
         source=r"""
         uint lane = thread_position_in_grid.x;
         uint out_block = thread_position_in_grid.y;
@@ -177,8 +185,8 @@ _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV = (
 
         uint input_row = BROADCAST_EXPERTS ? row / S : row;
         uint expert = expert_indices[row];
-        const device T* in_vec = x + input_row * K;
-        const device T* mat = weight + expert * O * K + out_row * K;
+        const device T* in_vec = x + size_t(input_row) * K;
+        const device T* mat = weight + (size_t(expert) * O + out_row) * K;
 
         float result[TM] = {0.0f, 0.0f, 0.0f, 0.0f};
         int col = int(lane * TN);
@@ -186,15 +194,12 @@ _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV = (
         int leftover = K - blockN * n_iter;
 
         for (int iter = 0; iter < n_iter; ++iter) {
-            float v[TN];
-            for (int tn = 0; tn < TN; ++tn) {
-                v[tn] = static_cast<float>(in_vec[col + tn]);
-            }
+            float4 v = verify_load4<T, K, false>(in_vec, col);
 
             for (int tm = 0; tm < TM; ++tm) {
+                float4 w = verify_load4<T, K, false>(mat + tm * K, col);
                 for (int tn = 0; tn < TN; ++tn) {
-                    result[tm] +=
-                        static_cast<float>(mat[tm * K + col + tn]) * v[tn];
+                    result[tm] += w[tn] * v[tn];
                 }
             }
 
@@ -202,17 +207,12 @@ _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV = (
         }
 
         if (leftover > 0) {
-            float v[TN];
-            for (int tn = 0; tn < TN; ++tn) {
-                v[tn] =
-                    (col + tn < K) ? static_cast<float>(in_vec[col + tn]) : 0.0f;
-            }
+            float4 v = verify_load4<T, K, true>(in_vec, col);
 
             for (int tm = 0; tm < TM; ++tm) {
+                float4 w = verify_load4<T, K, true>(mat + tm * K, col);
                 for (int tn = 0; tn < TN; ++tn) {
-                    T m =
-                        (col + tn < K) ? mat[tm * K + col + tn] : T(0);
-                    result[tm] += static_cast<float>(m) * v[tn];
+                    result[tm] += w[tn] * v[tn];
                 }
             }
         }
@@ -225,7 +225,7 @@ _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV = (
 
         if (lane == 0) {
             for (int tm = 0; tm < TM; ++tm) {
-                out[row * O + out_row + tm] = static_cast<T>(result[tm]);
+                out[size_t(row) * O + out_row + tm] = static_cast<T>(result[tm]);
             }
         }
     """,
@@ -311,7 +311,14 @@ def exact_speculative_verify_switch_weight(
     expert_indices: mx.array,
 ) -> mx.array | None:
     """Apply selected expert weights with singleton-equivalent accumulation."""
-    if _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV is None or x.ndim < 3:
+    if (
+        _EXACT_SPECULATIVE_VERIFY_SWITCH_GEMV is None
+        or x.ndim < 3
+        or weight.ndim != 3
+        or x.size < 8
+        or weight.size < 8
+        or not expert_indices.size
+    ):
         return None
 
     broadcast_experts = x.shape[:-1] == expert_indices.shape[:-1]
@@ -322,8 +329,7 @@ def exact_speculative_verify_switch_weight(
     dimensions = x.shape[-1]
     outputs = weight.shape[-2]
     if (
-        weight.ndim != 3
-        or weight.shape[-1] != dimensions
+        weight.shape[-1] != dimensions
         or outputs < 4
         or outputs % 4 != 0
         or dimensions >= 16 * outputs

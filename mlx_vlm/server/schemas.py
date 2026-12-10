@@ -607,6 +607,9 @@ class GenerationTimings(BaseModel):
     draft_rounds: Optional[int] = None
     draft_n: Optional[int] = None
     draft_n_accepted: Optional[int] = None
+    vision_cache_hits: Optional[int] = None
+    prefill_gpu_started_unix_s: Optional[float] = None
+    prefill_finished_unix_s: Optional[float] = None
 
     @staticmethod
     def _derive_gen_tps(token_times: List[float]) -> Optional[float]:
@@ -651,6 +654,9 @@ class GenerationTimings(BaseModel):
             draft_rounds=getattr(metrics, "draft_rounds", None),
             draft_n=getattr(metrics, "draft_n", None),
             draft_n_accepted=getattr(metrics, "draft_n_accepted", None),
+            vision_cache_hits=getattr(metrics, "vision_cache_hits", None),
+            prefill_gpu_started_unix_s=getattr(metrics, "prefill_gpu_started_unix_s", None),
+            prefill_finished_unix_s=getattr(metrics, "prefill_finished_unix_s", None),
         )
 
 

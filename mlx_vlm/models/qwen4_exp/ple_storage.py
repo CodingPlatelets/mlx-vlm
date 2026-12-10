@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -69,11 +70,27 @@ class OffloadedNGramEmbedding(nn.Embedding):
             self.weight = self._source_weight
 
     def __call__(self, indices):
-        # Indexing makes a copy of only the requested rows. BF16 is mapped as
-        # uint16 and bitcast, preserving every checkpoint bit without conversion.
-        return mx.array(self._rows[np.asarray(indices)]).view(
-            self._dtype, stream=mx.cpu
-        )
+        ids = np.asarray(indices)
+        if ids.size > 1:
+            unique, inverse = np.unique(ids.reshape(-1), return_inverse=True)
+            if _dedup_saves_copy(ids.size, unique.size, self._rows):
+                return _materialize_mmap_rows(
+                    self._rows[unique], self._dtype, ids.shape, inverse
+                )
+        return _materialize_mmap_rows(self._rows[ids], self._dtype, ids.shape)
+
+
+def _dedup_saves_copy(count, unique_count, rows):
+    saved_bytes = (count - unique_count) * rows.shape[-1] * rows.itemsize
+    return saved_bytes > count * np.dtype(np.int32).itemsize
+
+
+def _materialize_mmap_rows(rows, dtype, shape, inverse=None):
+    # BF16 checkpoint rows are mapped as uint16 and bitcast without conversion.
+    values = mx.array(rows).view(dtype, stream=mx.cpu)
+    if inverse is not None:
+        values = values[mx.array(inverse, dtype=mx.int32)]
+    return values.reshape(*shape, rows.shape[-1])
 
 
 def offload_ngram_embeddings(model, weights, sources):
@@ -246,6 +263,7 @@ class QuantizedMMapNGramEmbedding:
         if self.cache_rows < 0:
             raise ValueError("cache_rows must be non-negative")
         self._cache = OrderedDict()
+        self._lookup_lock = Lock()
         self._lookups = 0
         self._rows = 0
         self._hits = 0
@@ -431,19 +449,29 @@ class QuantizedMMapNGramEmbedding:
             for index in range(len(self._tensor_layout))
         )
 
-    def __call__(self, row_ids):
+    def prepare_rows(self, row_ids):
+        """Gather packed rows on the caller's CPU thread."""
         started = time.perf_counter()
         ids = np.asarray(row_ids).astype(np.int64, copy=False)
         if ids.size and (ids.min() < 0 or ids.max() >= self.row_count):
             raise IndexError("n-gram row outside mmap table")
         flat_ids = ids.reshape(-1)
         if not flat_ids.size:
-            return mx.zeros((*ids.shape, self.row_width), dtype=mx.bfloat16)
+            return ids.shape, (), None
 
         unique_ids, inverse = np.unique(flat_ids, return_inverse=True)
-        row_tensors = self._read_rows(unique_ids)
-        duplicate_count = flat_ids.size - unique_ids.size
-        self._hits += duplicate_count
+        with self._lookup_lock:
+            row_tensors = self._read_rows(unique_ids)
+            self._hits += flat_ids.size - unique_ids.size
+            self._lookups += 1
+            self._rows += ids.size
+            self._elapsed += time.perf_counter() - started
+        return ids.shape, row_tensors, inverse
+
+    def materialize_rows(self, prepared):
+        shape, row_tensors, inverse = prepared
+        if inverse is None:
+            return mx.zeros((*shape, self.row_width), dtype=mx.bfloat16)
         packed = mx.array(row_tensors[0], dtype=mx.uint32)
         if self.quantization["mode"] == "nvfp4":
             scales = mx.array(row_tensors[1], dtype=mx.uint8)
@@ -458,23 +486,24 @@ class QuantizedMMapNGramEmbedding:
         # required to restore caller order in both the unique and duplicate
         # cases.
         values = values[mx.array(inverse, dtype=mx.int64)]
-        self._lookups += 1
-        self._rows += ids.size
-        self._elapsed += time.perf_counter() - started
-        return values.reshape(*ids.shape, self.row_width)
+        return values.reshape(*shape, self.row_width)
+
+    def __call__(self, row_ids):
+        return self.materialize_rows(self.prepare_rows(row_ids))
 
     lookup = __call__
 
     @property
     def stats(self):
-        return LookupStats(
-            self._lookups,
-            self._rows,
-            self._hits,
-            self._misses,
-            self._bytes,
-            self._elapsed,
-        )
+        with self._lookup_lock:
+            return LookupStats(
+                self._lookups,
+                self._rows,
+                self._hits,
+                self._misses,
+                self._bytes,
+                self._elapsed,
+            )
 
 
 def build_quantized_ple_manifest(model_path, output_path, *, cache_rows=0):

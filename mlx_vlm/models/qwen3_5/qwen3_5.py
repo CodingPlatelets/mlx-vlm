@@ -2,11 +2,11 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from ..base import InputEmbeddingsFeatures
 from ..qwen3_vl import Model as Qwen3VLModel
 from ..qwen3_vl import processing_qwen3_vl  # noqa: F401
-from ..qwen3_vl.qwen3_vl import masked_scatter
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
@@ -55,6 +55,17 @@ class Model(Qwen3VLModel):
         self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
 
+    def get_cached_prefix_embeddings(self, input_ids, prefix_len, *, mask=None, **kwargs):
+        """Embed the uncached text and derive M-RoPE from the original media grid."""
+        position_ids, rope_deltas = self.language_model.get_rope_index(
+            input_ids, kwargs.get("image_grid_thw"), kwargs.get("video_grid_thw"), mask
+        )
+        return InputEmbeddingsFeatures(
+            inputs_embeds=self.language_model.model.embed_tokens(input_ids[:, prefix_len:]),
+            position_ids=position_ids,
+            rope_deltas=rope_deltas,
+        )
+
     def get_input_embeddings(
         self,
         input_ids: Optional[mx.array] = None,
@@ -82,6 +93,18 @@ class Model(Qwen3VLModel):
         dtype = self.vision_tower.patch_embed.proj.weight.dtype
         pixel_values = pixel_values.astype(dtype)
 
+        # Input tokens and grids are still host-ready at this point. Do the
+        # shape check and M-RoPE bookkeeping before submitting vision work.
+        host_ids = np.asarray(input_ids)
+        image_token = self.config.image_token_index
+        video_token = self.config.video_token_index
+        media_tokens = np.count_nonzero(
+            (host_ids == image_token) | (host_ids == video_token)
+        )
+        position_ids, rope_deltas = self.language_model.get_rope_index(
+            host_ids, image_grid_thw, video_grid_thw, mask
+        )
+
         # Get the input embeddings from the language model
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
@@ -92,11 +115,21 @@ class Model(Qwen3VLModel):
         if cached is not None:
             hidden_states = cached
         else:
-            # Get the ouptut hidden states from the vision model
-            hidden_states, _ = self.vision_tower(pixel_values, grid_thw)
-            if vision_cache is not None and kwargs.get("_image_key") is not None:
-                mx.eval(hidden_states)
-                vision_cache.put(kwargs["_image_key"], hidden_states)
+            vision_options = {
+                key: kwargs[key]
+                for key in ("vision_yield", "vision_chunk_size")
+                if key in kwargs
+            }
+            hidden_states, _ = self.vision_tower(pixel_values, grid_thw, **vision_options)
+        if media_tokens != hidden_states.size // inputs_embeds.shape[-1]:
+            raise ValueError(
+                f"Image features and image tokens do not match: "
+                f"tokens: {media_tokens}, features {hidden_states.shape[0]}"
+            )
+        key = kwargs.get("_image_key")
+        if cached is None and vision_cache is not None and key is not None:
+            mx.async_eval(hidden_states)
+            vision_cache.put(key, hidden_states)
 
         # Insert special image tokens in the input_ids
         inputs_embeds, _ = self.merge_input_ids_with_image_features(
@@ -107,39 +140,11 @@ class Model(Qwen3VLModel):
             self.config.video_token_index,
         )
 
-        position_ids, rope_deltas = self.language_model.get_rope_index(
-            input_ids, image_grid_thw, video_grid_thw, mask
-        )
-
         return InputEmbeddingsFeatures(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             rope_deltas=rope_deltas,
         )
-
-    @staticmethod
-    def merge_input_ids_with_image_features(
-        image_features, inputs_embeds, input_ids, image_token_index, video_token_index
-    ):
-        special_image_mask = input_ids == image_token_index
-        special_video_mask = input_ids == video_token_index
-        special_image_mask = special_image_mask | special_video_mask
-        n_image_tokens = special_image_mask.sum()
-        special_image_mask = special_image_mask[..., None]
-        special_image_mask = mx.broadcast_to(special_image_mask, inputs_embeds.shape)
-
-        n_image_features = image_features.shape[0]
-        n_image_mask_elements = special_image_mask.sum()
-        if n_image_mask_elements != image_features.size:
-            raise ValueError(
-                f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
-            )
-
-        inputs_embeds = masked_scatter(
-            inputs_embeds, special_image_mask, image_features
-        )
-
-        return inputs_embeds, special_image_mask
 
     def sanitize(self, weights):
         # The MTP draft shard is separate from the base model. Its presence

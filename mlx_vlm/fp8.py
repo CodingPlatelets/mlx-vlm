@@ -94,6 +94,19 @@ def _quantize_fp8_weight(
     return mx.quantize(restored, **target_quantization)
 
 
+def validate_fp8_pairs(weights, scale_suffix):
+    """Check both directions before touching the source weights."""
+    for key, weight in weights.items():
+        if key.endswith(scale_suffix):
+            weight_key = key.removesuffix(scale_suffix) + ".weight"
+            if weight_key not in weights:
+                raise ValueError(f"Missing FP8 weight for scale tensor {key!r}.")
+        elif key.endswith(".weight") and weight.dtype == mx.uint8:
+            scale_key = key.removesuffix(".weight") + scale_suffix
+            if scale_key not in weights:
+                raise ValueError(f"Missing FP8 scale {scale_key!r} for weight {key!r}.")
+
+
 def transform_fp8_weights(
     weights: dict[str, mx.array],
     config: dict,
@@ -114,6 +127,7 @@ def transform_fp8_weights(
 
     source = config["quantization_config"]
     scale_suffix = "." + source.get("scale_key", "weight_scale_inv")
+    validate_fp8_pairs(weights, scale_suffix)
     scale_keys = [key for key in weights if key.endswith(scale_suffix)]
     if not scale_keys:
         return weights, quantization
@@ -122,9 +136,6 @@ def transform_fp8_weights(
     for scale_key in scale_keys:
         prefix = scale_key[: -len(scale_suffix)]
         weight_key = prefix + ".weight"
-        if weight_key not in converted:
-            raise ValueError(f"Missing FP8 weight for scale tensor {scale_key!r}.")
-
         weight = converted.pop(weight_key)
         scale_inv = converted.pop(scale_key)
         quantized = _quantize_fp8_weight(weight, scale_inv, quantization)

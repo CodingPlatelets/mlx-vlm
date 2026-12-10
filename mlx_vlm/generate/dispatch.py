@@ -22,6 +22,7 @@ from ..kv_quant import (
     qsa_cache_identity,
 )
 from ..prompt_utils import apply_chat_template
+from ..speculative.cache_state import iter_leaf_caches
 from ..speculative.utils import format_speculative_stats
 from ..tokenizer_utils import make_streaming_detokenizer
 from ..utils import (
@@ -813,7 +814,15 @@ def _cache_fully_retained(c: Any) -> bool:
     return True  # KVCache / QuantizedKVCache retain the whole sequence
 
 
-def _prefix_cache_trim_amount(kv_cache: List[Any], prefix_len: int) -> Optional[int]:
+def _prompt_cache_committed_len(kv_cache):
+    offsets = [
+        int(entry.offset) for entry in iter_leaf_caches(kv_cache)
+        if isinstance(getattr(entry, "offset", None), (int, mx.array))
+    ]
+    return max(offsets, default=0)
+
+
+def _prefix_cache_trim_amount(kv_cache: List[Any], prefix_len: int, *, committed_len=None) -> Optional[int]:
     """Trailing tokens to drop so ``kv_cache`` keeps only its first ``prefix_len``.
 
     The old reuse path sliced key/value arrays directly --
@@ -826,7 +835,7 @@ def _prefix_cache_trim_amount(kv_cache: List[Any], prefix_len: int) -> Optional[
     evicted part of the prefix, or holds untrimmable state (e.g. the ``ArraysCache``
     of hybrid/linear-attention layers), and the caller must cold-prefill instead.
     """
-    cached_len = max((int(getattr(c, "offset", 0) or 0) for c in kv_cache), default=0)
+    cached_len = _prompt_cache_committed_len(kv_cache) if committed_len is None else committed_len
     n_drop = max(0, cached_len - prefix_len)
     if n_drop and not all(
         c.is_trimmable() and _cache_fully_retained(c) for c in kv_cache
@@ -835,7 +844,22 @@ def _prefix_cache_trim_amount(kv_cache: List[Any], prefix_len: int) -> Optional[
     return n_drop
 
 
-from .ar import generate_step
+def _save_prompt_cache_state(state, ids, caches, committed_len, *, visible_len, **identity):
+    """Save the reusable boundary when the target has consumed hidden tokens."""
+    trim = _prefix_cache_trim_amount(caches, visible_len, committed_len=committed_len)
+    if committed_len <= 0 or trim is None:
+        state.cache = None
+        state.committed_len = 0
+        return committed_len
+    if trim:
+        for cache in caches:
+            cache.trim(trim)
+    committed_len -= trim
+    state.update(ids[:visible_len], caches, committed_len=committed_len, **identity)
+    return committed_len
+
+
+from .ar import generate_step, requires_target_decoding
 
 
 @on_generation_stream
@@ -1055,13 +1079,18 @@ def stream_generate(
         kv_cache = prompt_cache_state.cache
         # None => a cache can't be trimmed back to the shared prefix (wrapped
         # rotating window); reusing it would corrupt state, so cold-prefill instead.
-        n_drop = _prefix_cache_trim_amount(kv_cache, prefix_len)
+        n_drop = _prefix_cache_trim_amount(
+            kv_cache, prefix_len, committed_len=prompt_cache_state.committed_len
+        )
         if (
             0 < prefix_len < input_ids.shape[1]
             and n_drop is not None
             and _apc_suffix_is_text_only(prefix_len)
             and _prime_cached_prefix_rope_state(model, input_ids, mask, kwargs)
         ):
+            # A generator closed mid-turn must never leave a cache advertised
+            # under the previous turn's token history.
+            prompt_cache_state.cache = None
             # Drop cached tokens past the shared prefix via each cache's own trim().
             for c in kv_cache:
                 if n_drop:
@@ -1157,6 +1186,8 @@ def stream_generate(
             kv_quant_scheme=kv_quant_scheme,
             qsa_indexer_kv_dtype=qsa_indexer_kv_dtype,
         )
+    if requires_target_decoding(kwargs):
+        kwargs["draft_model"] = None
     tracked_cache = kwargs["prompt_cache"]
 
     total_prompt_tokens = reused_prefix_len + input_ids.size
@@ -1185,6 +1216,7 @@ def stream_generate(
                     extra_hash=apc_extra_hash,
                 )
 
+        stop_check = getattr(tokenizer, "stopping_criteria", None)
         gen = generate_step(
             input_ids,
             model,
@@ -1194,47 +1226,58 @@ def stream_generate(
             prompt_cache_checkpoint_len=exact_checkpoint_len,
             prompt_cache_checkpoint_lengths=exact_checkpoint_lengths,
             verbose=verbose,
+            stop_check=stop_check,
             **kwargs,
         )
 
         tic = time.perf_counter() - vision_time
         generated_tokens = []
         finish_reason: Optional[str] = None
-        for n, (token, logprobs) in enumerate(gen):
-            if n == 0:
-                prompt_time = time.perf_counter() - tic
-                prompt_tps = total_prompt_tokens / prompt_time
-                tic = time.perf_counter()
+        try:
+            for n, (token, logprobs) in enumerate(gen):
+                if n == 0:
+                    prompt_time = time.perf_counter() - tic
+                    prompt_tps = total_prompt_tokens / prompt_time
+                    tic = time.perf_counter()
 
-            generated_tokens.append(token)
+                generated_tokens.append(token)
 
-            # Check thinking budget and force token if needed
-            if thinking_criteria is not None and kwargs.get("draft_model") is None:
-                thinking_criteria(token)
+                # Check thinking budget and force token if needed
+                if thinking_criteria is not None and kwargs.get("draft_model") is None:
+                    thinking_criteria(token)
 
-            # Stop generation if the token is in the eos_token_ids
-            if tokenizer.stopping_criteria(token):
-                finish_reason = "stop"
-                break
+                # Stop generation if the token is in the eos_token_ids
+                if stop_check is not None and stop_check(token):
+                    finish_reason = "stop"
+                    break
 
-            detokenizer.add_token(token, skip_special_token_ids=skip_special_token_ids)
+                detokenizer.add_token(token, skip_special_token_ids=skip_special_token_ids)
 
-            # Yield the last segment if streaming
-            yield GenerationResult(
-                text=detokenizer.last_segment,
-                token=token,
-                logprobs=logprobs,
-                prompt_tokens=total_prompt_tokens,
-                generation_tokens=n + 1,
-                total_tokens=total_prompt_tokens + n + 1,
-                prompt_tps=prompt_tps,
-                generation_tps=(n + 1) / (time.perf_counter() - tic),
-                peak_memory=mx.get_peak_memory() / 1e9,
-                cached_tokens=reused_prefix_len,
-            )
-        else:
-            # generate_step exhausted its budget without stopping_criteria firing.
-            finish_reason = "length"
+                # Yield the last segment if streaming
+                yield GenerationResult(
+                    text=detokenizer.last_segment,
+                    token=token,
+                    logprobs=logprobs,
+                    prompt_tokens=total_prompt_tokens,
+                    generation_tokens=n + 1,
+                    total_tokens=total_prompt_tokens + n + 1,
+                    prompt_tps=prompt_tps,
+                    generation_tps=(n + 1) / (time.perf_counter() - tic),
+                    peak_memory=mx.get_peak_memory() / 1e9,
+                    cached_tokens=reused_prefix_len,
+                )
+            else:
+                # generate_step exhausted its budget without stopping_criteria firing.
+                finish_reason = "length"
+
+        except BaseException:
+            if apc_coordinator is not None and apc_blocks_in_use:
+                apc_coordinator.manager.release(apc_blocks_in_use)
+            raise
+        finally:
+            close = getattr(gen, "close", None)
+            if callable(close):
+                close()
 
         if not generated_tokens:
             prompt_time = time.perf_counter() - tic
@@ -1255,6 +1298,29 @@ def stream_generate(
             )
             return
 
+        all_ids = full_input_ids_list + [int(t) for t in generated_tokens]
+        committed_len = _prompt_cache_committed_len(tracked_cache)
+        if prompt_cache_state is not None:
+            committed_len = _save_prompt_cache_state(
+                prompt_cache_state, all_ids, tracked_cache, committed_len,
+                visible_len=len(all_ids) - (finish_reason == "stop"),
+                video_timing=video_timing, **cache_identity_kwargs,
+            )
+
+        # APC: harvest new blocks from the post-generation KV state.
+        if apc_coordinator is not None and not apc_coordinator.is_checkpoint:
+            try:
+                apc_coordinator.commit(
+                    tracked_cache,
+                    all_ids[:committed_len],
+                    extra_hash=apc_extra_hash,
+                    skip_first_n_tokens=reused_prefix_len,
+                    blocks_in_use=apc_blocks_in_use,
+                )
+            except Exception as e:
+                logger.warning("APC store failed: %s", e)
+                apc_coordinator.manager.release(apc_blocks_in_use)
+
         detokenizer.finalize()
         yield GenerationResult(
             text=detokenizer.last_segment,
@@ -1273,34 +1339,6 @@ def stream_generate(
                 for t in generated_tokens
             ],
         )
-
-        # Save cache state for potential reuse on next turn
-        all_ids: Optional[List[int]] = None
-        if prompt_cache_state is not None:
-            all_ids = full_input_ids_list + [
-                t.item() if hasattr(t, "item") else t for t in generated_tokens
-            ]
-            prompt_cache_state.update(
-                all_ids, tracked_cache, video_timing=video_timing, **cache_identity_kwargs
-            )
-
-        # APC: harvest new blocks from the post-generation KV state.
-        if apc_coordinator is not None and not apc_coordinator.is_checkpoint:
-            try:
-                if all_ids is None:
-                    all_ids = full_input_ids_list + [
-                        t.item() if hasattr(t, "item") else t for t in generated_tokens
-                    ]
-                apc_coordinator.commit(
-                    tracked_cache,
-                    all_ids,
-                    extra_hash=apc_extra_hash,
-                    skip_first_n_tokens=reused_prefix_len,
-                    blocks_in_use=apc_blocks_in_use,
-                )
-            except Exception as e:
-                logger.warning("APC store failed: %s", e)
-                apc_coordinator.manager.release(apc_blocks_in_use)
 
         # Cleanup after generation
         mx.clear_cache()

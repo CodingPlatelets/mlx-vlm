@@ -66,6 +66,29 @@ class AutoregressiveMTPDraftModel(nn.Module):
         self._round_appended = 0
         return self._cache
 
+    def release_request_cache(self):
+        self._cache = []
+        self._seed_token = None
+        self._seed_hidden = None
+
+    def draft_round_rollback(self):
+        from ..cache_state import cache_rollback, iter_leaf_caches
+
+        names = (
+            "_seed_token", "_seed_hidden", "_next_position",
+            "_round_appended", "_draft_round",
+        )
+        original = [getattr(self, name) for name in names]
+        restore_caches = [cache_rollback(cache) for cache in iter_leaf_caches(self._cache)]
+
+        def restore():
+            for restore_cache in restore_caches:
+                restore_cache()
+            for name, value in zip(names, original):
+                setattr(self, name, value)
+
+        return restore
+
     def draft_eval_state(self):
         state = [self._seed_token, self._seed_hidden]
         for cache in self._cache:

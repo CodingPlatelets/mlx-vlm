@@ -4,6 +4,7 @@ from typing import Any, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from ...speculative.cache_state import (
     rollback_speculative_cache as rollback_cache_transaction,
@@ -205,7 +206,7 @@ def _qwen3_5_refresh_metadata(cache):
         cache._qwen3_5_metadata_revision = revision
 
 
-def _qwen3_5_left_padding_info(cache):
+def _qwen3_5_left_padding_info(cache, *, prefer_host=False):
     if cache is not None:
         _qwen3_5_refresh_metadata(cache)
     left_padding = getattr(cache, "left_padding", None)
@@ -216,8 +217,10 @@ def _qwen3_5_left_padding_info(cache):
     ):
         return None
 
-    # Padding arrays can change in place without changing their identity.
-    pads = tuple(int(p) for p in left_padding.tolist())
+    pads = getattr(cache, "left_padding_host", None) if prefer_host else None
+    if pads is None:
+        # Legacy caches can update padding in place without changing identity.
+        pads = tuple(int(p) for p in left_padding.tolist())
     return pads, max(pads)
 
 
@@ -1527,190 +1530,85 @@ class LanguageModel(nn.Module):
 
     def get_rope_index(
         self,
-        input_ids: mx.array,
+        input_ids: mx.array | np.ndarray,
         image_grid_thw: Optional[mx.array] = None,
         video_grid_thw: Optional[mx.array] = None,
         attention_mask: Optional[mx.array] = None,
     ):
         batch_size, seq_length = input_ids.shape
-        position_ids = mx.arange(seq_length, dtype=mx.int32)
-        position_ids = mx.broadcast_to(position_ids[None, :], (batch_size, seq_length))
-        spatial_merge_size = self.config.vision_config.spatial_merge_size
-        image_token_id = self.config.image_token_id
-        video_token_id = self.config.video_token_id
-        vision_start_token_id = self.config.vision_start_token_id
-        mrope_position_deltas = []
-        # The processor emits one vision block per temporal patch group, so
-        # expand each video grid (t, h, w) into t rows of (1, h, w) — the same
-        # split the reference implementation performs before indexing.
-        if video_grid_thw is not None:
-            rows = []
-            for thw in video_grid_thw.tolist():
-                rows.extend([[1, thw[1], thw[2]]] * int(thw[0]))
-            video_grid_thw = mx.array(rows, dtype=mx.int32)
-        if input_ids is not None and (
-            image_grid_thw is not None or video_grid_thw is not None
-        ):
-            total_input_ids = input_ids
+        if image_grid_thw is None and video_grid_thw is None:
             if attention_mask is None:
-                attention_mask = mx.ones_like(input_ids)
-            position_ids = mx.ones(
-                (3, input_ids.shape[0], input_ids.shape[1]), dtype=input_ids.dtype
-            )
-            image_index, video_index = 0, 0
-            for i, input_ids in enumerate(total_input_ids):
-                row_mask = attention_mask[i].tolist()
-                input_tokens = [
-                    token
-                    for token, keep in zip(input_ids.tolist(), row_mask)
-                    if keep == 1
-                ]
-                image_nums, video_nums = 0, 0
-                vision_tokens = [
-                    input_tokens[idx + 1]
-                    for idx, token in enumerate(input_tokens[:-1])
-                    if token == vision_start_token_id
-                ]
-                image_nums = sum(token == image_token_id for token in vision_tokens)
-                video_nums = sum(token == video_token_id for token in vision_tokens)
-                llm_pos_ids_list: list = []
-                st = 0
-                remain_images, remain_videos = image_nums, video_nums
-                for _ in range(image_nums + video_nums):
-                    if image_token_id in input_tokens and remain_images > 0:
-                        ed_image = input_tokens.index(image_token_id, st)
-                    else:
-                        ed_image = len(input_tokens) + 1
-                    if video_token_id in input_tokens and remain_videos > 0:
-                        ed_video = input_tokens.index(video_token_id, st)
-                    else:
-                        ed_video = len(input_tokens) + 1
-                    if ed_image < ed_video:
-                        t, h, w = (
-                            image_grid_thw[image_index][0],
-                            image_grid_thw[image_index][1],
-                            image_grid_thw[image_index][2],
-                        )
-                        image_index += 1
-                        remain_images -= 1
-                        ed = ed_image
-                    else:
-                        t, h, w = (
-                            video_grid_thw[video_index][0],
-                            video_grid_thw[video_index][1],
-                            video_grid_thw[video_index][2],
-                        )
-                        video_index += 1
-                        remain_videos -= 1
-                        ed = ed_video
-                    llm_grid_t, llm_grid_h, llm_grid_w = (
-                        t.item(),
-                        h.item() // spatial_merge_size,
-                        w.item() // spatial_merge_size,
-                    )
-                    text_len = ed - st
-                    st_idx = (
-                        llm_pos_ids_list[-1].max() + 1
-                        if len(llm_pos_ids_list) > 0
-                        else 0
-                    )
-                    index = mx.arange(text_len).reshape(1, text_len)
-                    index = mx.broadcast_to(index, (3, text_len))
-                    index = index + st_idx
-                    llm_pos_ids_list.append(index)
-                    t_index = mx.arange(llm_grid_t).reshape(llm_grid_t, 1)
-                    t_index = mx.broadcast_to(
-                        t_index, (llm_grid_t, llm_grid_h * llm_grid_w)
-                    )
-                    t_index = t_index.flatten()
-
-                    h_index = mx.arange(llm_grid_h).reshape(1, llm_grid_h, 1)
-                    h_index = mx.broadcast_to(
-                        h_index, (llm_grid_t, llm_grid_h, llm_grid_w)
-                    )
-                    h_index = h_index.flatten()
-
-                    w_index = mx.arange(llm_grid_w).reshape(1, 1, llm_grid_w)
-                    w_index = mx.broadcast_to(
-                        w_index, (llm_grid_t, llm_grid_h, llm_grid_w)
-                    )
-                    w_index = w_index.flatten()
-
-                    llm_pos_ids_list.append(
-                        mx.stack([t_index, h_index, w_index]) + text_len + st_idx
-                    )
-                    st = ed + llm_grid_t * llm_grid_h * llm_grid_w
-                if st < len(input_tokens):
-                    st_idx = (
-                        llm_pos_ids_list[-1].max() + 1
-                        if len(llm_pos_ids_list) > 0
-                        else 0
-                    )
-                    text_len = len(input_tokens) - st
-
-                    t_index = mx.arange(text_len).reshape(1, text_len)
-                    t_index = mx.broadcast_to(t_index, (3, text_len))
-
-                    llm_pos_ids_list.append(t_index + st_idx)
-
-                if not llm_pos_ids_list:
-                    mrope_position_deltas.append(0)
-                    continue
-
-                llm_positions = mx.concatenate(llm_pos_ids_list, axis=1).reshape(3, -1)
-                compact_max_position = llm_positions.max()
-                padded_positions = [[1] * total_input_ids.shape[1] for _ in range(3)]
-                compact_positions = llm_positions.tolist()
-                compact_idx = 0
-                for col, keep in enumerate(row_mask):
-                    if keep == 1:
-                        for dim in range(3):
-                            padded_positions[dim][col] = compact_positions[dim][
-                                compact_idx
-                            ]
-                        compact_idx += 1
-                llm_positions = mx.array(padded_positions, dtype=position_ids.dtype)
-                mask = mx.array(row_mask, dtype=mx.bool_)
-                expanded_mask = mx.expand_dims(mask, axis=0)
-                expanded_mask = mx.broadcast_to(expanded_mask, (3, 1, mask.shape[0]))
-                expanded_positions = mx.expand_dims(llm_positions, axis=1)
-                new_positions = mx.where(
-                    expanded_mask, expanded_positions, position_ids[:, i : i + 1, :]
-                )
-                updated_position_ids = mx.concatenate(
-                    [
-                        position_ids[:, :i, :],
-                        new_positions,
-                        position_ids[:, i + 1 :, :],
-                    ],
-                    axis=1,
-                )
-                position_ids = updated_position_ids
-                mrope_position_deltas.append(
-                    compact_max_position + 1 - len(input_tokens)
-                )
-            mrope_position_deltas = mx.array(mrope_position_deltas).reshape(-1, 1)
-            return position_ids, mrope_position_deltas
-        else:
-            if attention_mask is not None:
-                position_ids = mx.cumsum(attention_mask.astype(mx.int64), axis=-1) - 1
-                max_position_ids = position_ids.max(axis=-1, keepdims=True)
-                position_ids = mx.where(
-                    attention_mask == 0, mx.ones_like(position_ids), position_ids
-                )
-                mrope_position_deltas = (
-                    max_position_ids + 1 - attention_mask.sum(axis=-1, keepdims=True)
-                )
-            else:
-                position_ids = mx.arange(input_ids.shape[1]).reshape(1, -1)
                 position_ids = mx.broadcast_to(
-                    position_ids, (input_ids.shape[0], input_ids.shape[1])
+                    mx.arange(seq_length)[None, :], (batch_size, seq_length)
                 )
-                mrope_position_deltas = mx.zeros(
-                    [input_ids.shape[0], 1],
-                    dtype=input_ids.dtype,
+                if isinstance(input_ids, np.ndarray):
+                    input_ids = mx.array(input_ids)
+                dtype = input_ids.dtype
+                return position_ids, mx.zeros((batch_size, 1), dtype=dtype)
+
+            position_ids = mx.cumsum(attention_mask.astype(mx.int64), axis=-1) - 1
+            deltas = (
+                position_ids.max(axis=-1, keepdims=True) + 1
+                - attention_mask.sum(axis=-1, keepdims=True)
+            )
+            return mx.where(attention_mask == 0, 1, position_ids), deltas
+
+        # Transfer prompt metadata only once. Generate complete position spans on
+        # the host, with no device reductions or per-token Python assignments.
+        tokens = np.asarray(input_ids)
+        keep = None if attention_mask is None else np.asarray(attention_mask) == 1
+        spatial_merge = self.config.vision_config.spatial_merge_size
+        image_token = self.config.image_token_id
+        video_token = self.config.video_token_id
+        vision_start = self.config.vision_start_token_id
+
+        image_grids = iter(() if image_grid_thw is None else np.asarray(image_grid_thw))
+        video_grids = iter(())
+        if video_grid_thw is not None:
+            # The processor emits one vision block per temporal patch group.
+            grids = np.asarray(video_grid_thw).reshape(-1, 3)
+            video_grids = iter(np.repeat(grids[:, 1:], grids[:, 0], axis=0))
+
+        positions = np.ones((3, batch_size, seq_length), dtype=tokens.dtype)
+        deltas = np.zeros((batch_size, 1), dtype=np.int32)
+        for i, row in enumerate(tokens):
+            row_positions = positions[:, i]
+            columns = (
+                np.flatnonzero(keep[i]) if keep is not None else np.arange(seq_length)
+            )
+            row = row[columns]
+            media = np.flatnonzero(
+                (row[:-1] == vision_start)
+                & ((row[1:] == image_token) | (row[1:] == video_token))
+            ) + 1
+            start = position = 0
+            for stop in media:
+                if row[stop] == image_token:
+                    grid = next(image_grids, None)
+                else:
+                    spatial_grid = next(video_grids, None)
+                    grid = None if spatial_grid is None else (1, *spatial_grid)
+                if grid is None:
+                    raise ValueError("Missing M-RoPE grid for media tokens")
+                t, h, w = map(int, grid)
+                h //= spatial_merge
+                w //= spatial_merge
+                end = stop + t * h * w
+                if stop < start or min(t, h, w) <= 0 or end > row.size:
+                    raise ValueError("M-RoPE media grid does not fit the prompt")
+
+                row_positions[:, columns[start:stop]] = position + np.arange(stop - start)
+                position += stop - start
+                patch = np.arange(end - stop)
+                row_positions[:, columns[stop:end]] = position + np.stack(
+                    (patch // (h * w), patch // w % h, patch % w)
                 )
-            return position_ids, mrope_position_deltas
+                position += max(t, h, w)
+                start = end
+
+            row_positions[:, columns[start:]] = position + np.arange(row.size - start)
+            deltas[i, 0] = position - start
+        return mx.array(positions), mx.array(deltas)
 
     def __call__(
         self,
@@ -1900,6 +1798,9 @@ class LanguageModel(nn.Module):
             [] if capture_layer_ids is not None else None
         )
 
+        model_kwargs = {}
+        if kwargs.get("prefetched_ple") is not None:
+            model_kwargs["prefetched_ple"] = kwargs["prefetched_ple"]
         out = self.model(
             inputs,
             cache=cache,
@@ -1907,6 +1808,7 @@ class LanguageModel(nn.Module):
             position_ids=position_ids,
             capture_layer_ids=capture_layer_ids,
             hidden_sink=hidden_sink,
+            **model_kwargs,
         )
         if return_hidden:
             if hidden_sink is None:

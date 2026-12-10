@@ -9,11 +9,14 @@ import sys
 import time
 import warnings
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Event
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from tqdm import tqdm
 
 from .. import apc as _apc
@@ -66,6 +69,7 @@ logger = logging.getLogger("mlx_vlm.generate")
 
 DEFAULT_TOP_N_SIGMA = 0.0
 DEFAULT_CACHE_EVAL_INTERVAL = 50
+DEFAULT_QWEN4_MIXED_PREFILL_STEP_SIZE = 512
 
 
 def _get_batch_cache_eval_interval() -> int:
@@ -172,6 +176,18 @@ def normalize_resize_shape(values):
     return (values[0], values[0]) if len(values) == 1 else tuple(values)
 
 
+def requires_target_decoding(options):
+    """Features that need exact row logits and processor history."""
+    names = (
+        "logprobs", "logits_processors", "logit_bias", "repetition_penalty",
+        "presence_penalty", "frequency_penalty",
+    )
+    return any(
+        options.get(name) if isinstance(options, dict) else getattr(options, name, None)
+        for name in names
+    )
+
+
 @on_generation_stream
 def generate_step(
     input_ids: mx.array,
@@ -215,6 +231,7 @@ def generate_step(
     prompt_cache_checkpoint_lengths: Optional[List[int]] = None,
     seed: Optional[int] = None,
     verbose: bool = False,
+    stop_check=None,
     qsa_indexer_kv_dtype: Optional[str] = None,
     **kwargs,
 ) -> Generator[Tuple[mx.array, mx.array], None, None]:
@@ -352,6 +369,9 @@ def generate_step(
     )
     if logits_processors is not None:
         processors.extend(logits_processors)
+    requested_logprobs = kwargs.pop("logprobs", False)
+    if processors or requested_logprobs:
+        draft_model = None
 
     y = input_ids
     # Processor history follows text IDs, independently of embedding chunks.
@@ -388,10 +408,11 @@ def generate_step(
         )
         # Reset stale mRoPE state from any previous generation.
         lm = model.language_model if hasattr(model, "language_model") else model
-        if hasattr(lm, "_position_ids"):
-            lm._position_ids = None
-        if hasattr(lm, "_rope_deltas"):
-            lm._rope_deltas = None
+        if not any(isinstance(getattr(c, "offset", None), int) and c.offset for c in prompt_cache):
+            if hasattr(lm, "_position_ids"):
+                lm._position_ids = None
+            if hasattr(lm, "_rope_deltas"):
+                lm._rope_deltas = None
 
     def _step(y, inputs_embeds=None):
         nonlocal kwargs, last_outputs, target_sample_position
@@ -578,6 +599,7 @@ def generate_step(
             draft_block_size=draft_block_size,
             sampler_is_greedy=sampler_is_greedy,
             thinking_budget_criteria=thinking_budget_criteria,
+            stop_check=stop_check,
         )
         return
 
@@ -671,6 +693,9 @@ APC_PRIVATE_PROMPT_KEYS = (
     "_apc_tenant",
     "_apc_image_hash",
     "_apc_semantic_hash",
+    "_apc_preembed_pick",
+    "_apc_embedding_start",
+    "_apc_reembed",
 )
 
 
@@ -1128,6 +1153,7 @@ class PromptProgress:
     prompt_tps: float = 0.0
     prompt_time: float = 0.0
     cached_tokens: int = 0
+    prefill_finished_unix_s: Optional[float] = None
 
 
 def _sample_with_positions(
@@ -1169,9 +1195,10 @@ class GenerationBatch:
     class Response:
         uid: int
         token: int
-        token_logprob: float
+        token_logprob: Optional[float]
         finish_reason: Optional[str]
         top_logprobs: Optional[List[Tuple[int, float]]] = None
+        speculative_stats: Optional[Tuple[int, float, int]] = None
 
     def __init__(
         self,
@@ -1877,9 +1904,14 @@ class SpeculativeGenerationBatch:
             self._ensure_batch_state()
             rows = self._batch_rows[:]
             budgets = [self.max_tokens[row] - self._num_tokens[row] for row in rows]
+            if self.draft_kind == "mtp":
+                request_ids = getattr(self, "_profile_request_ids", {})
+                self._batch_state.profile_request_id = (
+                    request_ids.get(self._all_uids[rows[0]]) if len(rows) == 1 else None
+                )
+                self._batch_state.stop_check = self.stop_criteria
             emitted = self._batch_state.step(
-                budgets,
-                [self._num_tokens[row] for row in rows],
+                budgets, [self._num_tokens[row] for row in rows],
                 self.thinking_budget_criteria,
             )
             for position in range(max(map(len, emitted))):
@@ -1888,6 +1920,11 @@ class SpeculativeGenerationBatch:
                     if position < len(values):
                         tokens[row] = values[position]
                 self._append_token_responses(responses, tokens)
+            if hasattr(self._batch_state, "stats"):
+                indices = {self._all_uids[row]: i for i, row in enumerate(rows)}
+                for response in responses:
+                    if response.finish_reason is not None:
+                        response.speculative_stats = self._batch_state.stats(indices[response.uid])
         self._prune_batch_state()
         self._refresh_uids()
         return responses
@@ -1923,7 +1960,7 @@ class SpeculativeGenerationBatch:
                 self.Response(
                     uid=self._all_uids[row],
                     token=token,
-                    token_logprob=0.0,
+                    token_logprob=None,
                     finish_reason=finish_reason,
                 )
             )
@@ -1982,7 +2019,7 @@ class SpeculativeGenerationBatch:
                     self.Response(
                         uid=self._all_uids[row],
                         token=token,
-                        token_logprob=0.0,
+                        token_logprob=None,
                         finish_reason=finish_reason,
                     )
                 )
@@ -2000,7 +2037,7 @@ class SpeculativeGenerationBatch:
                         self.Response(
                             uid=self._all_uids[row],
                             token=None,
-                            token_logprob=0.0,
+                            token_logprob=None,
                             finish_reason="length",
                         )
                     )
@@ -2019,6 +2056,45 @@ class SpeculativeGenerationBatch:
 
         self._refresh_uids()
         return responses
+
+
+class _PromptPLEPrefetch:
+    """Own one host-only lookup at a time for a prompt batch."""
+
+    def __init__(self, prepare):
+        self._prepare = prepare
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ple-prefill"
+        )
+        self._pending = None
+
+    def schedule(self, start, stop):
+        span = (start, stop)
+        if self._pending is not None and self._pending[0] == span:
+            return
+        self._cancel_pending()
+        cancelled = Event()
+        future = self._executor.submit(self._prepare, start, stop, cancelled)
+        self._pending = (span, cancelled, future)
+
+    def take(self, start, stop):
+        self.schedule(start, stop)
+        _, _, future = self._pending
+        try:
+            return future.result()
+        finally:
+            self._cancel_pending()
+
+    def _cancel_pending(self):
+        if self._pending is not None:
+            _, cancelled, future = self._pending
+            self._pending = None
+            cancelled.set()
+            future.cancel()
+
+    def close(self):
+        self._cancel_pending()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 class PromptProcessingBatch:
@@ -2063,6 +2139,7 @@ class PromptProcessingBatch:
         draft_block_size: Optional[int] = None,
         greedy_sampling: bool = False,
         qsa_indexer_kv_dtype: Optional[str] = None,
+        ple_prefetch: Optional[_PromptPLEPrefetch] = None,
     ):
         (
             kv_bits,
@@ -2146,6 +2223,7 @@ class PromptProcessingBatch:
         self._apc_mode = apc_mode
         self._apc_harvest_enabled = True
         self._prompt_time_s = 0.0
+        self._prefill_finished_unix_s = None
         self._prompt_tokens_per_row: List[int] = []
         self._cached_tokens_per_row: List[int] = []
         for idx, suffix_len in enumerate(lengths):
@@ -2241,6 +2319,7 @@ class PromptProcessingBatch:
                 prefill_kwargs=policy_kwargs,
             ):
                 self.prefill_step_size = None
+        self._prefill_step_budget = (self.prefill_step_size or 0) * len(input_ids)
 
         if self._apc_coordinator is not None:
             self._apc_coordinator.prepare_prefill(
@@ -2249,6 +2328,40 @@ class PromptProcessingBatch:
                 prefill_step_size=self.prefill_step_size,
                 extra_reserve_bytes=self._prefill_extra_reserve_bytes,
             )
+
+        self._ple_prefetch = ple_prefetch
+        if self.needs_processing():
+            prefill_kwargs = {**self._prompt_kwargs, **self._speculative_prefill.kwargs}
+            split_rows = len(input_ids) > 1 and not (
+                prefill_kwargs.get("capture_layer_ids") is not None
+                or prefill_kwargs.get("return_hidden")
+            )
+            # Qwen4's row-wise prefill rebuilds the batched caches each step.
+            if not split_rows:
+                for entry in self.prompt_cache:
+                    reserve = getattr(entry, "reserve_prefill", None)
+                    if callable(reserve):
+                        reserve(max_length)
+            make_prefetcher = getattr(self.model, "make_ple_prefetcher", None)
+            if (
+                self._ple_prefetch is None
+                and callable(make_prefetcher)
+                and self._prompt_step_length() < max_length - 1
+            ):
+                host_ids = np.zeros((len(input_ids), max_length), dtype=np.int64)
+                for row, (ids, pad) in enumerate(zip(input_ids, left_padding)):
+                    host_ids[row, pad : pad + len(ids)] = ids
+                prepare = make_prefetcher(
+                    host_ids,
+                    self.prompt_cache if warm_cache is not None else None,
+                    left_padding=left_padding,
+                    split_rows=split_rows,
+                )
+                if prepare is not None:
+                    self._ple_prefetch = _PromptPLEPrefetch(prepare)
+            self._schedule_ple_prefetch()
+        else:
+            self._close_ple_prefetch()
 
     def _activate_apc_memory_plan(self):
         # Other batch groups share this manager and can replace or clear its
@@ -2266,6 +2379,7 @@ class PromptProcessingBatch:
 
     def remove(self, uid):
         """Remove one prefill row without restarting the remaining prompts."""
+        self._close_ple_prefetch()
         batch_size = len(self.uids)
         idx = self.uids.index(uid)
         keep = [i for i in range(batch_size) if i != idx]
@@ -2339,37 +2453,46 @@ class PromptProcessingBatch:
         return self._inputs_embeds.shape[1] > 1
 
     def _apc_checkpoint_column_for_meta(
-        self, batch_idx: int, meta: dict
+        self, batch_idx: int, meta: dict, start: int
     ) -> Optional[int]:
-        checkpoint_len = self._apc_pending_checkpoint(meta)
+        offset = (
+            0 if self._right_pad_per_row is not None
+            else self._left_padding_per_row[batch_idx]
+        )
+        prefix_len = int(meta.get("prefix_len", 0) or 0)
+        after = prefix_len + max(0, start - offset)
+        checkpoint_len = self._apc_pending_checkpoint(meta, after=after)
         if (
             not self._apc_uses_checkpoints()
             or checkpoint_len <= 0
             or meta.get("checkpoint_done")
         ):
             return None
-        prefix_len = int(meta.get("prefix_len", 0) or 0)
         if checkpoint_len <= prefix_len:
-            meta["checkpoint_done"] = True
+            if start == self._processed_prompt_columns:
+                meta["checkpoint_done"] = True
+            return None
+        if checkpoint_len <= after:
             return None
         if self._right_pad_per_row is not None:
             suffix_checkpoint = checkpoint_len - prefix_len
             if suffix_checkpoint >= self._suffix_lens[batch_idx]:
                 return None
             return suffix_checkpoint
-        return self._left_padding_per_row[batch_idx] + checkpoint_len - prefix_len
+        return offset + checkpoint_len - prefix_len
 
-    def _apc_pending_checkpoint(self, meta: dict) -> int:
+    def _apc_pending_checkpoint(self, meta: dict, *, after: int = 0) -> int:
         lengths = meta.get("checkpoint_lengths")
         if lengths is None:
             return int(meta.get("checkpoint_len") or 0)
         processed = max(
             int(meta.get("prefix_len") or 0),
             int(meta.get("checkpoint_stored") or 0),
+            after,
         )
         return next((n for n in lengths if n > processed), 0)
 
-    def _next_apc_checkpoint_column(self) -> Optional[int]:
+    def _next_apc_checkpoint_column(self, start: Optional[int] = None) -> Optional[int]:
         if (
             self._apc_manager is None
             or not self._apc_uses_checkpoints()
@@ -2377,13 +2500,14 @@ class PromptProcessingBatch:
             or self._inputs_embeds is None
         ):
             return None
-        start = self._processed_prompt_columns
-        end = start + self._inputs_embeds.shape[1]
+        current = self._processed_prompt_columns
+        start = current if start is None else start
+        end = current + self._inputs_embeds.shape[1]
         next_col: Optional[int] = None
         for batch_idx, meta in enumerate(self._apc_meta):
             if meta is None:
                 continue
-            col = self._apc_checkpoint_column_for_meta(batch_idx, meta)
+            col = self._apc_checkpoint_column_for_meta(batch_idx, meta, start)
             if col is None or col <= start or col >= end:
                 continue
             next_col = col if next_col is None else min(next_col, col)
@@ -2450,26 +2574,46 @@ class PromptProcessingBatch:
             out[k] = _slice_sequence_aligned_prompt_kwarg(k, out[k], stop=n)
         return out
 
+    def _prompt_step_length(self, start: Optional[int] = None) -> int:
+        current = self._processed_prompt_columns
+        start = current if start is None else start
+        remaining = current + self._inputs_embeds.shape[1] - start
+        step = self.prefill_step_size or remaining
+        n = min(step, remaining - 1)
+        # Finish shorter right-padded rows at a chunk boundary so we can keep
+        # their last real token's logits before subsequent chunks consume pad.
+        # Some models only return the final column's logits during prefill.
+        if self._right_pad_per_row is not None:
+            pending_ends = [length for length in self._suffix_lens if length > start]
+            if pending_ends:
+                n = min(n, min(pending_ends) - start)
+        checkpoint_col = self._next_apc_checkpoint_column(start)
+        if checkpoint_col is not None:
+            n = min(n, checkpoint_col - start)
+        return n
+
+    def _schedule_ple_prefetch(self, start=None):
+        if self._ple_prefetch is not None and self._inputs_embeds is not None:
+            start = self._processed_prompt_columns if start is None else start
+            if self.prefill_step_size is None and self._next_apc_checkpoint_column(start) is None:
+                return
+            n = self._prompt_step_length(start)
+            if n > 0:
+                self._ple_prefetch.schedule(start, start + n)
+
+    def _close_ple_prefetch(self):
+        if self._ple_prefetch is not None:
+            self._ple_prefetch.close()
+            self._ple_prefetch = None
+
     def prompt_step(self) -> int:
         """Process one chunk of the prompt. Returns tokens processed."""
         if not self.needs_processing():
             return 0
 
         self._activate_apc_memory_plan()
-        step = self.prefill_step_size or self._inputs_embeds.shape[1]
-        n = min(step, self._inputs_embeds.shape[1] - 1)
-        # Finish shorter right-padded rows at a chunk boundary so we can keep
-        # their last real token's logits before subsequent chunks consume pad.
-        # Some models only return the final column's logits during prefill.
-        finished_rows = []
-        if self._right_pad_per_row is not None:
-            start = self._processed_prompt_columns
-            pending_ends = [length for length in self._suffix_lens if length > start]
-            if pending_ends:
-                n = min(n, min(pending_ends) - start)
-        checkpoint_col = self._next_apc_checkpoint_column()
-        if checkpoint_col is not None:
-            n = min(n, checkpoint_col - self._processed_prompt_columns)
+        start = self._processed_prompt_columns
+        n = self._prompt_step_length()
         if n <= 0:
             return 0
         prompt_kwargs = {
@@ -2477,6 +2621,15 @@ class PromptProcessingBatch:
             **self._speculative_prefill.kwargs,
             "logits_to_keep": 1,
         }
+        if self._ple_prefetch is not None:
+            if n == 1 and any(pad > start for pad in self._left_padding_per_row):
+                # The single-token decode path may consume left padding.
+                self._close_ple_prefetch()
+            else:
+                prepared = self._ple_prefetch.take(start, start + n)
+                if prepared is not None:
+                    prompt_kwargs["prefetched_ple"] = prepared
+                self._schedule_ple_prefetch(start + n)
         with mx.stream(mx.cpu):
             chunk_input_ids = self._input_ids[:, :n]
         output = self.model(
@@ -2487,6 +2640,7 @@ class PromptProcessingBatch:
             **prompt_kwargs,
         )
         self._speculative_prefill.append(output)
+        finished_rows = []
         if self._right_pad_per_row is not None:
             end = self._processed_prompt_columns + n
             finished_rows = [
@@ -2537,6 +2691,7 @@ class PromptProcessingBatch:
                 prompt_tps=prompt_tokens / self._prompt_time_s,
                 prompt_time=self._prompt_time_s,
                 cached_tokens=cached_tokens,
+                prefill_finished_unix_s=self._prefill_finished_unix_s,
             )
             for uid, prompt_tokens, cached_tokens in zip(
                 self._prompt_uids,
@@ -2549,6 +2704,7 @@ class PromptProcessingBatch:
         self, sampler, stop_criteria, compute_logprobs=True, top_logprobs_k=0
     ) -> GenerationBatch:
         """Process final tokens and transition to GenerationBatch."""
+        self._close_ple_prefetch()
         self._activate_apc_memory_plan()
         call_kwargs = dict(self._prompt_kwargs)
         if self.draft_model is not None and self.draft_kind is not None:
@@ -2717,6 +2873,7 @@ class PromptProcessingBatch:
         if rope_deltas is not None:
             eval_targets.append(rope_deltas)
         mx.eval(*eval_targets)
+        self._prefill_finished_unix_s = time.time()
 
         # APC: harvest the post-prefill K/V into hashed blocks. Done after the
         # final prefill forward but before the cache references are released
@@ -2832,7 +2989,8 @@ class BatchGenerator:
     Continuous batching with separate prompt processing and generation phases.
 
     ``prefill_step_size`` is a shared prompt-token budget, including padding.
-    While peers decode, prompt work is additionally capped at 256 tokens.
+    While peers decode, the default cap is 512 tokens for Qwen4 and 256
+    for other models.
     Models requiring unchunked prefill retain their existing policy.
 
     Streaming callers should publish decode_step() responses before calling
@@ -2862,7 +3020,7 @@ class BatchGenerator:
         kv_group_size: Optional[int] = None,
         kv_quant_scheme: Optional[str] = None,
         quantized_kv_start: Optional[int] = None,
-        compute_logprobs: bool = True,
+        compute_logprobs: Optional[bool] = None,
         top_logprobs_k: int = 0,
         logits_processors: Optional[
             List[Callable[[mx.array, mx.array], mx.array]]
@@ -2906,7 +3064,11 @@ class BatchGenerator:
             kv_key_bits,
             kv_value_bits,
         )
-        self.compute_logprobs = compute_logprobs
+        if compute_logprobs or top_logprobs_k or logits_processors:
+            draft_model = None
+        self.compute_logprobs = (
+            draft_model is None if compute_logprobs is None else compute_logprobs
+        )
         self.top_logprobs_k = top_logprobs_k
         self.logits_processors = logits_processors or []
         self.draft_model = draft_model
@@ -2916,11 +3078,6 @@ class BatchGenerator:
         self.draft_kind = draft_kind
         self.draft_block_size = draft_block_size
         self.greedy_sampling = greedy_sampling or sampler is None
-        if self.draft_model is not None:
-            compute_logprobs = False
-            top_logprobs_k = 0
-            self.compute_logprobs = False
-            self.top_logprobs_k = 0
         self.apc = (
             _apc.APCCoordinator(apc_manager, model) if apc_manager is not None else None
         )
@@ -2954,6 +3111,7 @@ class BatchGenerator:
         )
         self._prompt_batch: Optional[PromptProcessingBatch] = None
         self._unprocessed_sequences = []
+        self._queued_ple_prefetch = {}
 
         self._prompt_tokens_counter = 0
         self._prompt_time_counter = 0
@@ -3061,6 +3219,9 @@ class BatchGenerator:
         uid, ids_list, max_toks, prompt_kwargs, lps, criteria = sequence
         if not ids_list or len(ids_list) < 2:
             return None
+        preembed_pick = (prompt_kwargs or {}).get("_apc_preembed_pick")
+        if preembed_pick:
+            return dict(preembed_pick)
         coordinator = getattr(self, "apc", None)
         lookup_kwargs = {
             "defer_on_pressure": defer_on_pressure,
@@ -3175,9 +3336,67 @@ class BatchGenerator:
         )
         if budget is None:
             return None
-        if len(getattr(self, "_generation_batch", ())):
-            budget = min(budget, 256)
+        if getattr(self, "peer_decoding", False) or len(
+            getattr(self, "_generation_batch", ())
+        ):
+            mixed = 256
+            model = getattr(self, "model", None)
+            if getattr(model, "supports_nvfp4_kv_cache", False) is True:
+                mixed = DEFAULT_QWEN4_MIXED_PREFILL_STEP_SIZE
+                try:
+                    override = int(os.environ.get("QWEN4_MIXED_PREFILL_STEP_SIZE", mixed))
+                except ValueError:
+                    override = 0
+                if override > 0:
+                    mixed = override
+            budget = min(budget, mixed)
         return max(1, budget // batch_size)
+
+    def _start_vision_ple_prefetch(self, input_ids, ids):
+        """Start a cold singleton lookup before submitting vision embeddings."""
+        make_prefetcher = getattr(self.model, "make_ple_prefetcher", None)
+        if (
+            not callable(make_prefetcher)
+            or self._prompt_batch is not None
+            or self._unprocessed_sequences
+            or input_ids is None
+            or input_ids.ndim != 2
+            or input_ids.shape[0] != 1
+            or input_ids.shape[1] < 2
+        ):
+            return ids, None
+        step = self._prefill_chunk_size(1)
+        if step is None:
+            return ids, None
+        if ids is None:
+            ids = input_ids.squeeze(0).tolist()
+        prepare = make_prefetcher(np.asarray([ids], dtype=np.int64))
+        if prepare is None:
+            return ids, None
+        prefetch = _PromptPLEPrefetch(prepare)
+        prefetch.schedule(0, min(step, len(ids) - 1))
+        return ids, prefetch
+
+    def _take_queued_ple_prefetch(self, sequences, *, reuse):
+        queued = getattr(self, "_queued_ple_prefetch", {})
+        selected = None
+        for sequence in sequences:
+            prefetch = queued.pop(sequence[0], None)
+            if prefetch is not None:
+                if reuse and len(sequences) == 1:
+                    selected = prefetch
+                else:
+                    prefetch.close()
+        return selected
+
+    @staticmethod
+    def _prompt_embeddings_for(kwargs, prefix_len):
+        if not kwargs or "_apc_embedding_start" not in kwargs:
+            return kwargs
+        if prefix_len == kwargs["_apc_embedding_start"]:
+            return kwargs
+        _, embedded = kwargs["_apc_reembed"](prefix_len)
+        return {**kwargs, **embedded, "_apc_embedding_start": prefix_len}
 
     def _build_mixed_prompt_batch(
         self, sequences: List[tuple], picks=None
@@ -3210,20 +3429,23 @@ class BatchGenerator:
 
         # Per-row prefix length and suffix tokens
         prefix_lens = [p["prefix_len"] if p else 0 for p in picks]
+        prompt_kwargs_list = [
+            self._prompt_embeddings_for(kw, length)
+            for kw, length in zip(prompt_kwargs_list, prefix_lens)
+        ]
         suffix_ids_list = [full_ids[i][prefix_lens[i] :] for i in range(len(sequences))]
         suffix_lens = [len(s) for s in suffix_ids_list]
 
         max_suffix_len = max(suffix_lens)
         right_pad_per_row = [max_suffix_len - s for s in suffix_lens]
 
-        # Source inputs_embeds: every row's prompt_kwargs holds the full-prompt
-        # embeddings. Slice to suffix per-row, right-pad to max_suffix_len, stack.
+        # Right-pad and stack each row's uncached suffix embeddings.
         suffix_embeds_per_row: List[mx.array] = []
         for i, kw in enumerate(prompt_kwargs_list):
             if kw is None or kw.get("inputs_embeds") is None:
                 raise ValueError("APC mixed prefill requires precomputed inputs_embeds")
-            full = kw["inputs_embeds"]  # [1, full_len, D]
-            suff = full[:, prefix_lens[i] :, :]
+            start = prefix_lens[i] - kw.get("_apc_embedding_start", 0)
+            suff = kw["inputs_embeds"][:, start:, :]
             pad = right_pad_per_row[i]
             if pad > 0:
                 pad_emb = mx.zeros(
@@ -3419,7 +3641,16 @@ class BatchGenerator:
         return self._stream
 
     def close(self):
-        if self._wire_stack is not None:
+        queued = getattr(self, "_queued_ple_prefetch", {})
+        for prefetch in queued.values():
+            prefetch.close()
+        queued.clear()
+        close_prefetch = getattr(
+            getattr(self, "_prompt_batch", None), "_close_ple_prefetch", None
+        )
+        if callable(close_prefetch):
+            close_prefetch()
+        if getattr(self, "_wire_stack", None) is not None:
             self._wire_stack.close()
             self._wire_stack = None
 
@@ -3458,6 +3689,10 @@ class BatchGenerator:
             logits_processors = [self.logits_processors] * len(prompts)
         elif len(logits_processors) != len(prompts):
             raise ValueError("Insufficient number of logits_processors provided")
+        if getattr(self, "draft_model", None) is not None and any(logits_processors):
+            if self.has_work:
+                raise ValueError("Prompts with logits processors require a target-only batch.")
+            self.draft_model = None
         if thinking_budget_criteria is None:
             thinking_budget_criteria = [None] * len(prompts)
         elif len(thinking_budget_criteria) != len(prompts):
@@ -3485,7 +3720,8 @@ class BatchGenerator:
             # Waiting in the queue.
             for i, (seq_uid, _, _, _, _, _) in enumerate(self._unprocessed_sequences):
                 if seq_uid == uid:
-                    self._unprocessed_sequences.pop(i)
+                    sequence = self._unprocessed_sequences.pop(i)
+                    self._take_queued_ple_prefetch([sequence], reuse=False)
                     return True
 
             # Being prefilled
@@ -3618,7 +3854,12 @@ class BatchGenerator:
         # The constructor may disable chunking for this model/request.
         if batch.prefill_step_size is not None:
             batch.prefill_step_size = self._prefill_chunk_size(
-                len(batch.uids), fallback=batch.prefill_step_size * len(batch.uids)
+                len(batch.uids),
+                fallback=getattr(
+                    batch,
+                    "_prefill_step_budget",
+                    batch.prefill_step_size * len(batch.uids),
+                ),
             )
         needs_processing = batch.needs_processing()
         tic = time.perf_counter()
@@ -3724,10 +3965,14 @@ class BatchGenerator:
                 for pick in picks or []:
                     self._release_prefill_pick(pick)
             admitted_uids = {s[0] for s in sequences}
+            for sequence in sequences:
+                if sequence[3] is not None:
+                    sequence[3].pop("_apc_preembed_pick", None)
             self._unprocessed_sequences = [
                 s for s in self._unprocessed_sequences if s[0] not in admitted_uids
             ]
             if mixed is not None:
+                self._take_queued_ple_prefetch(sequences, reuse=False)
                 self._prompt_batch = mixed
                 self._prompt_tokens_counter += self._prompt_batch.total_prompt_tokens
                 return self._advance_prompt_batch()
@@ -3735,7 +3980,7 @@ class BatchGenerator:
             uids = [s[0] for s in sequences]
             input_ids = [s[1] for s in sequences]
             max_tokens_list = [s[2] for s in sequences]
-            prompt_kwargs_list = [s[3] for s in sequences]
+            prompt_kwargs_list = [self._prompt_embeddings_for(s[3], 0) for s in sequences]
             logits_processors = [s[4] for s in sequences]
             thinking_budget_criteria = [s[5] for s in sequences]
 
@@ -3749,36 +3994,46 @@ class BatchGenerator:
             prompt_batch_cls = _generate_module_override(
                 "PromptProcessingBatch", PromptProcessingBatch
             )
-            self._prompt_batch = prompt_batch_cls(
-                model=self.model,
-                uids=uids,
-                input_ids=input_ids,
-                max_tokens=max_tokens_list,
-                inputs_embeds=inputs_embeds,
-                prompt_kwargs=merged_kwargs,
-                logits_processors=logits_processors,
-                thinking_budget_criteria=thinking_budget_criteria,
-                prefill_step_size=self._prefill_chunk_size(len(sequences)),
-                kv_bits=self.kv_bits,
-                kv_key_bits=getattr(self, "kv_key_bits", None),
-                kv_value_bits=getattr(self, "kv_value_bits", None),
-                kv_key_scheme=getattr(self, "kv_key_scheme", None),
-                kv_value_scheme=getattr(self, "kv_value_scheme", None),
-                kv_group_size=self.kv_group_size,
-                kv_quant_scheme=self.kv_quant_scheme,
-                qsa_indexer_kv_dtype=getattr(self, "qsa_indexer_kv_dtype", "bf16"),
-                quantized_kv_start=getattr(
-                    self, "quantized_kv_start", DEFAULT_QUANTIZED_KV_START
-                ),
-                apc_meta=apc_meta,
-                apc_manager=self.apc_manager,
-                apc_coordinator=getattr(self, "apc", None),
-                apc_mode=self.apc_mode,
-                draft_model=getattr(self, "draft_model", None),
-                draft_kind=getattr(self, "draft_kind", None),
-                draft_block_size=getattr(self, "draft_block_size", None),
-                greedy_sampling=getattr(self, "greedy_sampling", False),
-            )
+            ple_prefetch = self._take_queued_ple_prefetch(sequences, reuse=True)
+            try:
+                prefetch_kwargs = (
+                    {"ple_prefetch": ple_prefetch} if ple_prefetch is not None else {}
+                )
+                self._prompt_batch = prompt_batch_cls(
+                    model=self.model,
+                    uids=uids,
+                    input_ids=input_ids,
+                    max_tokens=max_tokens_list,
+                    inputs_embeds=inputs_embeds,
+                    prompt_kwargs=merged_kwargs,
+                    logits_processors=logits_processors,
+                    thinking_budget_criteria=thinking_budget_criteria,
+                    prefill_step_size=self._prefill_chunk_size(len(sequences)),
+                    kv_bits=self.kv_bits,
+                    kv_key_bits=getattr(self, "kv_key_bits", None),
+                    kv_value_bits=getattr(self, "kv_value_bits", None),
+                    kv_key_scheme=getattr(self, "kv_key_scheme", None),
+                    kv_value_scheme=getattr(self, "kv_value_scheme", None),
+                    kv_group_size=self.kv_group_size,
+                    kv_quant_scheme=self.kv_quant_scheme,
+                    qsa_indexer_kv_dtype=getattr(self, "qsa_indexer_kv_dtype", "bf16"),
+                    quantized_kv_start=getattr(
+                        self, "quantized_kv_start", DEFAULT_QUANTIZED_KV_START
+                    ),
+                    apc_meta=apc_meta,
+                    apc_manager=self.apc_manager,
+                    apc_coordinator=getattr(self, "apc", None),
+                    apc_mode=self.apc_mode,
+                    draft_model=getattr(self, "draft_model", None),
+                    draft_kind=getattr(self, "draft_kind", None),
+                    draft_block_size=getattr(self, "draft_block_size", None),
+                    greedy_sampling=getattr(self, "greedy_sampling", False),
+                    **prefetch_kwargs,
+                )
+            except BaseException:
+                if ple_prefetch is not None:
+                    ple_prefetch.close()
+                raise
             self._prompt_tokens_counter += self._prompt_batch.total_prompt_tokens
 
             return self._advance_prompt_batch()

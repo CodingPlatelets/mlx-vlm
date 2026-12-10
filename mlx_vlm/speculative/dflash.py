@@ -343,6 +343,7 @@ class DFlashBatch:
             draft, enabled=not greedy and not self.positioned_sampling
         )
         self.draft_caches = [draft.make_cache() for _ in self.bonus]
+        self._stats = [(0, 0, 0)] * len(self.bonus)
 
     @property
     def state(self):
@@ -369,6 +370,7 @@ class DFlashBatch:
         row.cache = caches
         row.hidden = [mx.contiguous(self.hidden[index])]
         row.bonus = [self.bonus[index]]
+        row._stats = [self._stats[index]]
         # These objects belong exclusively to this row; the caller removes it
         # from the live batch immediately after taking the snapshot.
         row.draft_caches = [self.draft_caches[index]]
@@ -388,6 +390,7 @@ class DFlashBatch:
             current.extend(incoming)
         self.hidden.extend(other.hidden)
         self.bonus.extend(other.bonus)
+        self._stats.extend(other._stats)
         self.draft_caches.extend(other.draft_caches)
 
     def filter(self, keep):
@@ -402,6 +405,7 @@ class DFlashBatch:
             self.cache.clear()
         self.hidden = [self.hidden[i] for i in keep]
         self.bonus = [self.bonus[i] for i in keep]
+        self._stats = [self._stats[i] for i in keep]
         self.draft_caches = [self.draft_caches[i] for i in keep]
 
     def step(self, budgets, positions, thinking_budget_criteria=None):
@@ -518,9 +522,15 @@ class DFlashBatch:
             raise
         self.hidden = [hidden[i : i + 1, : len(row)] for i, row in enumerate(tokens)]
         self.bonus = [row[-1] for row in tokens]
-        for count in accepted:
-            _record_speculative_round(self.draft, count, block_size - 1)
+        for i, count in enumerate(accepted):
+            proposed = block_size - 1
+            rounds, accepted_total, drafted_total = self._stats[i]
+            self._stats[i] = (rounds + 1, accepted_total + count, drafted_total + proposed)
+            _record_speculative_round(self.draft, count, proposed)
         return tokens
+
+    def stats(self, row):
+        return self._stats[row]
 
 
 def _dflash_rounds(

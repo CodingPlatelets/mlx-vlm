@@ -18,6 +18,8 @@ _NGRAM_SHARD_RE = re.compile(r"\.ngram_embedding\.shard_(\d+)(?=\.)")
 
 
 class Model(Qwen3_5Model):
+    supports_nvfp4_kv_cache = True
+
     def __init__(self, config: ModelConfig):
         nn.Module.__init__(self)
         self.config = config
@@ -143,3 +145,13 @@ class Model(Qwen3_5Model):
     @property
     def cast_predicate(self):
         return self.language_model.cast_predicate
+
+    def make_ple_prefetcher(
+        self, input_ids, cache=None, *, left_padding=None, split_rows=False
+    ):
+        return self.language_model.make_ple_prefetcher(
+            input_ids,
+            cache,
+            left_padding=left_padding,
+            split_rows=split_rows,
+        )

@@ -168,6 +168,11 @@ def _server_runtime_snapshot() -> dict:
         if native_context_size is not None and configured_context_limit is not None
         else configured_context_limit or native_context_size
     )
+    worker = runtime.response_generator
+    worker_thread = getattr(worker, "_thread", None)
+    worker_alive = worker_thread.is_alive() if worker_thread is not None else None
+    drafter = getattr(worker, "draft_model", None)
+    draft_config = getattr(drafter, "config", None)
     queue_depth = 0
     if runtime.response_generator is not None and hasattr(
         runtime.response_generator, "requests"
@@ -186,7 +191,9 @@ def _server_runtime_snapshot() -> dict:
         "loaded_model": default_cache.get("model_path", None),
         "model_ready": (
             default_cache.get("model_path") is not None
-            and runtime.response_generator is not None
+            and worker is not None
+            and worker_alive is not False
+            and not getattr(worker, "_stop", False)
             and not runtime.preload_in_progress
         ),
         "loaded_adapter": default_cache.get("adapter_path", None),
@@ -207,6 +214,23 @@ def _server_runtime_snapshot() -> dict:
         ),
         "continuous_batching_enabled": runtime.response_generator is not None,
         "request_queue_depth": queue_depth,
+        "worker_alive": worker_alive,
+        "cache_layout": {
+            "kv_quant_scheme": getattr(worker, "kv_quant_scheme", None),
+            "kv_bits": getattr(worker, "kv_bits", None),
+            "kv_group_size": getattr(worker, "kv_group_size", None),
+            "qsa_indexer_kv_dtype": getattr(worker, "qsa_indexer_kv_dtype", None),
+            "apc_mode": getattr(worker, "apc_mode", None),
+        },
+        "drafter": {
+            "kind": getattr(worker, "draft_kind", None),
+            "path": getattr(worker, "draft_model_path", None),
+            "loaded": drafter is not None,
+            "block_size": getattr(worker, "draft_block_size", None)
+            or getattr(draft_config, "runtime_block_size", None)
+            or getattr(drafter, "default_runtime_block_size", None)
+            or getattr(draft_config, "block_size", None),
+        },
         "audio_queue_depth": audio_queue_depth,
         "preload_failures": dict(runtime.preload_failures),
         "preload_in_progress": runtime.preload_in_progress,
@@ -1464,7 +1488,13 @@ async def health_check(request: Request):
     _require_management_api_key(request)
     runtime = _server_runtime_snapshot()
     result = {
-        "status": "healthy",
+        "status": (
+            "unavailable" if runtime["worker_alive"] is False
+            else "healthy"
+        ),
+        "worker_alive": runtime["worker_alive"],
+        "cache_layout": runtime["cache_layout"],
+        "drafter": runtime["drafter"],
         "loaded_model": runtime["loaded_model"],
         "model_ready": runtime["model_ready"],
         "preload_in_progress": runtime["preload_in_progress"],

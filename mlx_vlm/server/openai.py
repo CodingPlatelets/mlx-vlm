@@ -40,6 +40,7 @@ from ..utils import prepare_inputs
 from . import compaction, continuation
 from .cluster_types import GenerationProgress, PromptProgress
 from .generation import (
+    run_with_request_handle,
     GenerationMetrics,
     PromptTooLongError,
     _build_metrics_envelope,
@@ -1483,13 +1484,16 @@ async def responses_endpoint(request: Request):
                     if runtime.response_generator is not None:
                         # generate() blocks on _cpu_preprocess + queue.get;
                         # offload so concurrent handlers preprocess in parallel.
-                        ctx, token_iter = await asyncio.to_thread(
-                            continuation.start_generation,
-                            runtime.response_generator.generate,
-                            formatted_prompt,
-                            images if images else None,
-                            None,  # audio
-                            gen_args,
+                        worker = runtime.response_generator
+                        ctx, token_iter = await run_with_request_handle(
+                            request, worker,
+                            lambda: continuation.start_generation(
+                                worker.generate,
+                                formatted_prompt,
+                                images if images else None,
+                                None,  # audio
+                                gen_args,
+                            ),
                         )
                         usage_stats["input_tokens"] = ctx.prompt_tokens
 
@@ -1880,9 +1884,11 @@ async def responses_endpoint(request: Request):
 
                 if runtime.response_generator is not None:
 
+                    worker = runtime.response_generator
+
                     def _blocking_resp():
                         metrics = GenerationMetrics()
-                        ctx_, ti = runtime.response_generator.generate(
+                        ctx_, ti = worker.generate(
                             prompt=formatted_prompt,
                             images=images if images else None,
                             args=gen_args,
@@ -1909,7 +1915,9 @@ async def responses_endpoint(request: Request):
                         output_tokens,
                         finish_reason,
                         metrics,
-                    ) = await asyncio.to_thread(_blocking_resp)
+                    ) = await run_with_request_handle(
+                        request, worker, _blocking_resp
+                    )
                 else:
                     result = generate(
                         model=model,
@@ -2229,6 +2237,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         if compacted_context is not None:
             gen_args.max_tokens = compacted_context.max_output_tokens
 
+        gen_args.bypass_vision_cache = (
+            http_request is not None
+            and http_request.headers.get("x-vision-cache", "").lower() == "bypass"
+        )
+        vision_cache = (
+            None if gen_args.bypass_vision_cache else runtime.model_cache.get("vision_cache")
+        )
+
         template_kwargs = gen_args.to_template_kwargs()
         if tool_choice is not None:
             template_kwargs["tool_choice"] = tool_choice
@@ -2283,6 +2299,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
         if request.stream:
             # Streaming response using ResponseGenerator for continuous batching
+            gen_args._reuse_preflight_inputs = True
             runtime.metrics.begin_request(
                 endpoint="/chat/completions",
                 model=request.model,
@@ -2333,13 +2350,16 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         generate_kwargs = {"args": gen_args}
                         if videos:
                             generate_kwargs["videos"] = videos
-                        ctx, token_iter = await asyncio.to_thread(
-                            continuation.start_generation,
-                            runtime.response_generator.generate,
-                            formatted_prompt,
-                            images if images else None,
-                            audio if audio else None,
-                            **generate_kwargs,
+                        worker = runtime.response_generator
+                        ctx, token_iter = await run_with_request_handle(
+                            http_request, worker,
+                            lambda: continuation.start_generation(
+                                worker.generate,
+                                formatted_prompt,
+                                images if images else None,
+                                audio if audio else None,
+                                **generate_kwargs,
+                            ),
                         )
 
                         output_tokens = 0
@@ -2395,7 +2415,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             )
 
                             chunk_logprobs = None
-                            if request.logprobs and token.finish_reason != "stop":
+                            if (
+                                request.logprobs
+                                and token.logprobs is not None
+                                and getattr(token, "token_count", 1)
+                                and token.finish_reason != "stop"
+                            ):
                                 req_top_k = int(request.top_logprobs or 0)
                                 chunk_logprobs = ChatLogprobs(
                                     content=[
@@ -2533,7 +2558,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             image=images,
                             audio=audio,
                             video=videos,
-                            vision_cache=runtime.model_cache.get("vision_cache"),
+                            vision_cache=vision_cache,
                             apc_manager=runtime.apc_manager,
                             args=gen_args,
                             **kwargs,
@@ -2804,6 +2829,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
                 if runtime.response_generator is not None:
 
+                    worker = runtime.response_generator
+
                     def _blocking_generate():
                         metrics = GenerationMetrics()
                         logprobs: List[
@@ -2812,7 +2839,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         text = ""
                         pt = gt = 0
                         fr = None
-                        ctx, token_iter = runtime.response_generator.generate(
+                        ctx, token_iter = worker.generate(
                             prompt=formatted_prompt,
                             images=images if images else None,
                             audio=audio if audio else None,
@@ -2824,7 +2851,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             text += token.text
                             gt += getattr(token, "token_count", 1)
                             metrics.record_chunk(token)
-                            if request.logprobs and token.finish_reason != "stop":
+                            if (
+                                request.logprobs
+                                and token.logprobs is not None
+                                and getattr(token, "token_count", 1)
+                                and token.finish_reason != "stop"
+                            ):
                                 logprobs.append(
                                     (token.token, token.logprobs, token.top_logprobs)
                                 )
@@ -2844,7 +2876,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         finish_reason,
                         metrics,
                         collected_logprobs,
-                    ) = await asyncio.to_thread(_blocking_generate)
+                    ) = await run_with_request_handle(
+                        http_request, worker, _blocking_generate
+                    )
                 else:
                     gen_result = generate(
                         model=model,
@@ -2854,7 +2888,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         audio=audio,
                         video=videos,
                         verbose=logger.isEnabledFor(logging.DEBUG),
-                        vision_cache=runtime.model_cache.get("vision_cache"),
+                        vision_cache=vision_cache,
                         apc_manager=runtime.apc_manager,
                         **gen_args.to_generate_kwargs(),
                         **kwargs,

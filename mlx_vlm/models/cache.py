@@ -1369,6 +1369,30 @@ class ArraysCache(_BaseCache):
 
         self._invalidate_derived_metadata()
 
+    def speculative_rollback(self):
+        # Replay mutates its row cursors even after committing. Keep independent
+        # row objects and the pre-round graph references for a cross-layer abort.
+        from copy import copy
+
+        state = self.__dict__.copy()
+        state["_cache"] = list(self._cache)
+        if self._gdn_replay is not None:
+            replay = copy(self._gdn_replay)
+            replay._rows = [copy(row) for row in replay._rows]
+            state["_gdn_replay"] = replay
+
+        def restore():
+            generation = self._speculation_generation
+            self.__dict__.clear()
+            self.__dict__.update(state)
+            self._speculation_generation = generation
+            self._speculation = None
+            if self._gdn_replay is not None:
+                self._read_gdn_state()
+            self._invalidate_derived_metadata()
+
+        return restore
+
     def validate_speculation(self, lengths, generation: Optional[int] = None):
         transaction = self._speculation
         if transaction is None:

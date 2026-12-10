@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(
     reason="Requires Metal",
 )
 
-_WINDOW = 16
+_WINDOW = 32
 _VERIFY = 4
 
 
@@ -68,6 +68,40 @@ def _legacy(inputs, initial, lengths, mask=None):
     return y, committed
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_projected_replay_at_two_byte_offsets(dtype):
+    from mlx_vlm.models.qwen4_exp.gdn_replay import GDNReplay
+
+    mx.random.seed(218)
+    state = mx.random.normal((2, 32, 128, 128)) * 0.075
+    actual = GDNReplay(state, window=8)
+    expected = [GDNReplay(state[b : b + 1], window=8) for b in range(2)]
+    mask = mx.array([[True, False, True, True], [False, True, False, True]])
+    for keep in (2, 0, None, 3, None, 2, 0):
+        q, k, v, g, beta = _inputs(2)
+        q, k, v = (a.astype(dtype) for a in (q, k, v))
+
+        def offset_view(a):
+            flat = mx.concatenate((mx.zeros((1,), dtype=dtype), a.flatten()))
+            mx.eval(flat)
+            return flat[1:].reshape(a.shape)
+
+        inputs = (q, k, v, g, beta)
+        output = actual.verify(offset_view(q), offset_view(k), v, g, beta, mask)
+        reference = mx.concatenate([
+            replay.verify(*(a[b : b + 1] for a in inputs), mask[b : b + 1])
+            for b, replay in enumerate(expected)
+        ])
+        _assert_close(output, reference, 0.0)
+        _assert_close(actual.preview(), mx.concatenate([r.preview() for r in expected]), 0.0)
+        for replay in (actual, *expected):
+            if keep is None:
+                replay.abort()
+            else:
+                replay.commit(keep)
+    _assert_close(actual.materialize(), mx.concatenate([r.materialize() for r in expected]), 0.0)
+
+
 @pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize("correlated", [False, True])
 def test_replay_matches_snapshot_kernel_over_multiple_flushes(batch, correlated):
@@ -80,9 +114,10 @@ def test_replay_matches_snapshot_kernel_over_multiple_flushes(batch, correlated)
     flushes = 0
     filled_window = False
     seen_lengths = set()
-    for step in range(32):
+    # Exercise at least three flushes even for the singleton acceptance schedule.
+    for step in range(44):
         lengths = tuple(
-            4 if step < 3 else (step + row) % _VERIFY + 1 for row in range(batch)
+            4 if step < 8 else (step + row) % _VERIFY + 1 for row in range(batch)
         )
         seen_lengths.update(lengths)
         # A masked token counts toward the cursor but leaves the GDN state alone.
@@ -130,6 +165,73 @@ def test_replay_matches_snapshot_kernel_over_multiple_flushes(batch, correlated)
     assert tuple(replay.lengths) == (0,) * batch
     if batch == 1:
         assert replay.materialize() is materialized
+
+
+def test_default_window_reuses_batched_chunks_across_abort_and_partial_commit():
+    from mlx_vlm.models.qwen4_exp.gdn_replay import GDNReplay
+
+    mx.random.seed(548)
+    state = mx.zeros((2, 32, 128, 128), dtype=mx.float32)
+    replay = GDNReplay(state)
+    assert replay.window == _WINDOW
+    for step in range(8):
+        inputs = _inputs(2)
+        expected, state = _legacy(inputs, state, [4, 4])
+        previous = replay._batched_records
+        output = replay.verify(*inputs)
+        pending = replay._batched_pending
+        assert pending.shape[:2] == (2, 4)
+        assert replay._batched_records is previous
+        assert replay.lengths == (4 * step, 4 * step)
+        _assert_close(output, expected, 2e-3)
+        replay.commit(4)
+        assert all(
+            old is kept for old, kept in zip(previous, replay._batched_records)
+        )
+        assert replay._batched_records[-1][0] is pending
+        mx.eval(state)
+    assert replay.lengths == (_WINDOW, _WINDOW)
+
+    records, checkpoint = replay._batched_records, replay.checkpoint
+    inputs = _inputs(2)
+    expected, preview = _legacy(inputs, state, [4, 4])
+    output = replay.verify(*inputs)
+    assert replay.lengths == (0, 0)
+    assert replay.checkpoint is not checkpoint
+    _assert_close(output, expected, 2e-3)
+    _assert_close(replay.preview(), preview, 5e-3)
+    replay.abort()
+    assert replay.lengths == (_WINDOW, _WINDOW)
+    assert replay._batched_records is records
+    assert replay.checkpoint is checkpoint
+
+    _assert_close(replay.verify(*inputs), expected, 2e-3)
+    replay.commit([1, 3])
+    assert replay.lengths == (1, 3)
+    _, state = _legacy(inputs, state, [1, 3])
+    inputs = _inputs(2)
+    expected, state = _legacy(inputs, state, [2, 0])
+    _assert_close(replay.verify(*inputs), expected, 2e-3)
+    replay.commit([2, 0])
+    _assert_close(replay.materialize(), state, 5e-3)
+
+
+def test_single_record_chunks_stay_in_window_past_metal_binding_limit():
+    from mlx_vlm.models.qwen4_exp.gdn_replay import GDNReplay, _MAX_HISTORY_CHUNKS
+
+    mx.random.seed(661)
+    state = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+    replay = GDNReplay(state)
+    checkpoint = replay.checkpoint
+    for count in range(_MAX_HISTORY_CHUNKS + 2):
+        inputs = _inputs(1)
+        expected, state = _legacy(inputs, state, [1])
+        _assert_close(replay.verify(*inputs), expected, 2e-3)
+        replay.commit(1)
+        assert replay.checkpoint is checkpoint
+        assert replay.lengths == (count + 1,)
+        mx.eval(state)
+    _assert_close(replay.materialize(), state, 5e-3)
 
 
 def test_fp16_replay_with_a_larger_window():

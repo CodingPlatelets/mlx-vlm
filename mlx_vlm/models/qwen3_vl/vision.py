@@ -1,4 +1,5 @@
 from itertools import accumulate
+from typing import Callable, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -6,6 +7,9 @@ import mlx.nn as nn
 from ..base import ensure_fused_sdpa
 from ..rope_utils import rotate_half
 from .config import VisionConfig
+
+
+DEFAULT_VISION_CHUNK_SIZE = 4
 
 
 def check_array_shape(arr):
@@ -28,22 +32,25 @@ def check_array_shape(arr):
 
 
 @mx.compile
+def _rotary_tables(freqs):
+    freqs = mx.concatenate((freqs, freqs), axis=-1)[None, :, None, :]
+    return mx.cos(freqs), mx.sin(freqs)
+
+
+@mx.compile
+def _apply_rotary(tensor, cos, sin) -> mx.array:
+    return (tensor * cos + rotate_half(tensor) * sin).astype(tensor.dtype)
+
+
+@mx.compile
+def _residual_and_layer_norm(residual, attended, weight, bias, eps):
+    hidden_states = residual + attended
+    return hidden_states, mx.fast.layer_norm(hidden_states, weight, bias, eps)
+
+
+@mx.compile
 def apply_rotary_pos_emb_vision(tensor, freqs) -> mx.array:
-    orig_dtype = tensor.dtype
-
-    cos = mx.cos(freqs)
-    sin = mx.sin(freqs)
-
-    cos = mx.expand_dims(cos, axis=1)
-    cos = mx.tile(cos, (1, 1, 2))
-    cos = mx.expand_dims(cos, axis=0)
-
-    sin = mx.expand_dims(sin, axis=1)
-    sin = mx.tile(sin, (1, 1, 2))
-    sin = mx.expand_dims(sin, axis=0)
-
-    output = (tensor * cos) + (rotate_half(tensor) * sin)
-    return output.astype(orig_dtype)
+    return _apply_rotary(tensor, *_rotary_tables(freqs))
 
 
 class VisionRotaryEmbedding(nn.Module):
@@ -119,29 +126,31 @@ class Attention(nn.Module):
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
         self.proj = nn.Linear(dim, dim)
 
-    def __call__(
-        self, x: mx.array, cu_seqlens: mx.array, rotary_pos_emb: mx.array = None
-    ) -> mx.array:
+    def __call__(self, x: mx.array, split_indices: list[int], rotary_tables) -> mx.array:
         seq_length = x.shape[0]
         qkv = (
             self.qkv(x).reshape(seq_length, 3, self.num_heads, -1).transpose(1, 0, 2, 3)
         )
         q, k, v = mx.split(qkv, 3)
 
-        q = apply_rotary_pos_emb_vision(mx.expand_dims(q, 0), rotary_pos_emb)[0]
-        k = apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), rotary_pos_emb)[0]
+        q = _apply_rotary(q, *rotary_tables)
+        k = _apply_rotary(k, *rotary_tables)
 
         q = q.transpose(0, 2, 1, 3)
         k = k.transpose(0, 2, 1, 3)
         v = v.transpose(0, 2, 1, 3)
 
-        splits = [
-            mx.split(tensor, cu_seqlens[1:-1].tolist(), axis=2) for tensor in (q, k, v)
-        ]
+        splits = [mx.split(tensor, split_indices, axis=2) for tensor in (q, k, v)]
 
         attn_outputs = []
         for q, k, v in zip(*splits):
-            attn_outputs.append(ensure_fused_sdpa(q, k, v, self.scale))
+            if self.head_dim == 72 and q.shape[2] > 8:
+                # MLX supports width 72 in full attention and selects its own
+                # NAX padding when appropriate. Avoid the intermediate width 80.
+                out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
+            else:
+                out = ensure_fused_sdpa(q, k, v, self.scale)
+            attn_outputs.append(out)
 
         output = mx.concatenate(attn_outputs, axis=2)
         output = output.transpose(0, 2, 1, 3).reshape(seq_length, -1)
@@ -168,14 +177,16 @@ class Qwen3VLMoEVisionBlock(nn.Module):
         self.attn = Attention(dim=config.hidden_size, num_heads=config.num_heads)
         self.mlp = MLP(dim=config.hidden_size, hidden_dim=config.intermediate_size)
 
-    def __call__(self, hidden_states, cu_seqlens, rotary_pos_emb) -> mx.array:
-        hidden_states = hidden_states + self.attn(
+    def __call__(self, hidden_states, split_indices, rotary_tables) -> mx.array:
+        attended = self.attn(
             self.norm1(hidden_states),
-            cu_seqlens=cu_seqlens,
-            rotary_pos_emb=rotary_pos_emb,
+            split_indices=split_indices,
+            rotary_tables=rotary_tables,
         )
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
-        return hidden_states
+        hidden_states, normalized = _residual_and_layer_norm(
+            hidden_states, attended, self.norm2.weight, self.norm2.bias, self.norm2.eps
+        )
+        return hidden_states + self.mlp(normalized)
 
 
 class VisionModel(nn.Module):
@@ -228,16 +239,18 @@ class VisionModel(nn.Module):
             for _ in range(len(config.deepstack_visual_indexes))
         ]
 
-    def rot_pos_emb(self, grid_thw: mx.array) -> mx.array:
+    def rot_pos_emb(self, grid_thw) -> mx.array:
         merge_size = self.spatial_merge_size
+        if isinstance(grid_thw, mx.array):
+            grid_thw = grid_thw.tolist()
 
         # Get max grid size for frequency table
-        max_hw = int(mx.max(grid_thw[:, 1:]).item())
+        max_hw = max(int(max(height, width)) for _, height, width in grid_thw)
         freq_table = self.rotary_pos_emb(max_hw)  # Shape: (max_hw, dim // 2)
 
         pos_ids = []
 
-        for num_frames, height, width in grid_thw.tolist():
+        for num_frames, height, width in grid_thw:
             num_frames, height, width = int(num_frames), int(height), int(width)
             merged_h, merged_w = height // merge_size, width // merge_size
 
@@ -290,7 +303,7 @@ class VisionModel(nn.Module):
         return embeddings
 
     def fast_pos_embed_interpolate(self, grid_thw):
-        grid_thw_list = grid_thw.tolist()
+        grid_thw_list = grid_thw.tolist() if isinstance(grid_thw, mx.array) else grid_thw
         idx_list = [[] for _ in range(4)]
         weight_list = [[] for _ in range(4)]
 
@@ -328,15 +341,17 @@ class VisionModel(nn.Module):
             ]
 
             for i in range(4):
-                idx_list[i].extend(indices[i].tolist())
-                weight_list[i].extend(weights[i].tolist())
+                idx_list[i].append(indices[i])
+                weight_list[i].append(weights[i])
 
-        idx_tensor = mx.array(idx_list, dtype=mx.int32)
+        idx_tensor = mx.stack([mx.concatenate(indices) for indices in idx_list])
         # Weight the rows in the dtype they come back in, not in pos_embed.weight.dtype:
         # a quantized pos_embed is an nn.QuantizedEmbedding whose weight is the packed
         # uint32 array, and casting the fractional weights to it truncates them to 0.
         pos_embeds = self.pos_embed(idx_tensor)
-        weight_tensor = mx.array(weight_list, dtype=pos_embeds.dtype)
+        weight_tensor = mx.stack(
+            [mx.concatenate(weights) for weights in weight_list]
+        ).astype(pos_embeds.dtype)
         pos_embeds = pos_embeds * weight_tensor[:, :, None]
         patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
 
@@ -376,49 +391,55 @@ class VisionModel(nn.Module):
         self,
         hidden_states: mx.array,
         grid_thw: mx.array,
+        *,
+        vision_yield: Optional[Callable[[], Optional[bool]]] = None,
+        vision_chunk_size: int = DEFAULT_VISION_CHUNK_SIZE,
         **kwargs,
-    ) -> mx.array:
-
+    ) -> tuple[mx.array, list[mx.array]]:
+        grid_thw = [tuple(map(int, row)) for row in grid_thw.tolist()]
+        frame_sizes = [
+            height * width
+            for frames, height, width in grid_thw
+            for _ in range(frames)
+        ]
+        split_indices = list(accumulate(frame_sizes[:-1]))
         hidden_states = self.patch_embed(hidden_states)
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
         hidden_states = hidden_states + pos_embeds
-        rotary_pos_emb = self.rot_pos_emb(grid_thw)
+        rotary_tables = _rotary_tables(self.rot_pos_emb(grid_thw))
 
-        seq_len = hidden_states.shape[0]
-        hidden_states = hidden_states.reshape(seq_len, -1)
-        rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
+        if vision_yield is not None and vision_chunk_size < 1:
+            raise ValueError("vision_chunk_size must be positive")
+        deepstack_features = []
+        depth = len(self.blocks)
+        start = 0
+        while start < depth:
+            stop = (
+                depth if vision_yield is None else min(start + vision_chunk_size, depth)
+            )
+            hidden_states, features = self._run_blocks(
+                hidden_states, split_indices, rotary_tables, start, stop
+            )
+            deepstack_features.extend(features)
+            if vision_yield is not None and stop < depth:
+                # Submit this slice before letting decode submit its next step.
+                mx.async_eval(hidden_states, *features)
+                if vision_yield() is False:
+                    vision_yield = None
+            start = stop
 
-        # Assuming grid_thw has shape (batch_size, 3)
-        batch_size = grid_thw.shape[0]
+        return self.merger(hidden_states), deepstack_features
 
-        # Calculate cu_seqlens for each item in the batch
-        cu_seqlens = []
-        for i in range(batch_size):
-            seq_len = grid_thw[i, 1] * grid_thw[i, 2]
-            cu_seqlens.append(mx.repeat(seq_len, int(grid_thw[i, 0])))
-
-        # Concatenate the cu_seqlens for all items in the batch
-        cu_seqlens = mx.concatenate(cu_seqlens)
-
-        cu_seqlens = mx.cumsum(cu_seqlens.astype(mx.int32), axis=0)
-        cu_seqlens = mx.pad(cu_seqlens, (1, 0), mode="constant", constant_values=0)
-
-        deepstack_feature_lists = []
-        for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(
-                hidden_states,
-                cu_seqlens=cu_seqlens,
-                rotary_pos_emb=rotary_pos_emb,
+    def _run_blocks(self, hidden_states, split_indices, rotary_tables, start, stop):
+        deepstack_features = []
+        for layer_num in range(start, stop):
+            hidden_states = self.blocks[layer_num](
+                hidden_states, split_indices, rotary_tables
             )
             if layer_num in self.deepstack_visual_indexes:
-                deepstack_feature = self.deepstack_merger_list[
-                    self.deepstack_visual_indexes.index(layer_num)
-                ](hidden_states)
-                deepstack_feature_lists.append(deepstack_feature)
-
-        hidden_states = self.merger(hidden_states)
-
-        return hidden_states, deepstack_feature_lists
+                index = self.deepstack_visual_indexes.index(layer_num)
+                deepstack_features.append(self.deepstack_merger_list[index](hidden_states))
+        return hidden_states, deepstack_features
 
     def sanitize(self, weights):
         sanitized_weights = {}

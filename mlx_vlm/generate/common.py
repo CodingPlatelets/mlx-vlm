@@ -351,6 +351,9 @@ def wired_limit(model: nn.Module, streams: Optional[List[mx.Stream]] = None):
             "https://github.com/ml-explore/mlx-lm/tree/main#large-models"
         )
     old_limit = mx.set_wired_limit(max_rec_size)
+    old_cache_limit = None
+    if model_bytes > 0.5 * max_rec_size and hasattr(mx, "set_cache_limit"):
+        old_cache_limit = mx.set_cache_limit(min(4 * 1024**3, max_rec_size // 8))
     try:
         yield
     finally:
@@ -359,6 +362,8 @@ def wired_limit(model: nn.Module, streams: Optional[List[mx.Stream]] = None):
                 mx.synchronize(stream)
         else:
             mx.synchronize()
+        if old_cache_limit is not None:
+            mx.set_cache_limit(old_cache_limit)
         mx.set_wired_limit(old_limit)
 
 
@@ -396,6 +401,7 @@ class PromptCacheState:
     def __init__(self):
         self.cache: Optional[List[Any]] = None
         self.token_ids: Optional[List[int]] = None
+        self.committed_len = 0
         self.video_timing: tuple[float, ...] = ()
         self.cache_identity: Optional[str] = None
 
@@ -413,7 +419,7 @@ class PromptCacheState:
             or self.cache_identity != cache_identity
         ):
             return 0
-        max_len = min(len(self.token_ids), len(new_ids))
+        max_len = min(len(self.token_ids), len(new_ids), self.committed_len)
         for i in range(max_len):
             if self.token_ids[i] != new_ids[i]:
                 return i
@@ -424,11 +430,13 @@ class PromptCacheState:
         token_ids: list,
         kv_cache: list,
         *,
+        committed_len: Optional[int] = None,
         video_timing: tuple[float, ...] = (),
         cache_identity: Optional[str] = None,
     ):
         """Store the full token sequence and corresponding KV cache."""
         self.token_ids = list(token_ids)
+        self.committed_len = len(token_ids) if committed_len is None else committed_len
         self.cache = kv_cache
         self.video_timing = video_timing
         self.cache_identity = cache_identity

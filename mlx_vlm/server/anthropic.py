@@ -21,6 +21,7 @@ from ..tools import (
 )
 from ..utils import prepare_inputs
 from .generation import (
+    run_with_request_handle,
     GenerationMetrics,
     PromptTooLongError,
     _build_metrics_envelope,
@@ -760,12 +761,15 @@ async def anthropic_messages_endpoint(http_request: Request):
 
                 try:
                     if runtime.response_generator is not None:
-                        ctx, token_iter = await asyncio.to_thread(
-                            runtime.response_generator.generate,
-                            formatted_prompt,
-                            images if images else None,
-                            None,
-                            gen_args,
+                        worker = runtime.response_generator
+                        ctx, token_iter = await run_with_request_handle(
+                            http_request, worker,
+                            lambda: worker.generate(
+                                formatted_prompt,
+                                images if images else None,
+                                None,
+                                gen_args,
+                            ),
                         )
                         prompt_tokens = ctx.prompt_tokens
 
@@ -777,7 +781,7 @@ async def anthropic_messages_endpoint(http_request: Request):
 
                         token_source = "continuous_batching"
                     else:
-                        token_iterator = stream_generate(
+                        token_iter = stream_generate(
                             model=model,
                             processor=processor,
                             prompt=formatted_prompt,
@@ -789,7 +793,7 @@ async def anthropic_messages_endpoint(http_request: Request):
 
                         def _next_token():
                             try:
-                                return next(token_iterator)
+                                return next(token_iter)
                             except StopIteration:
                                 return None
 
@@ -874,6 +878,13 @@ async def anthropic_messages_endpoint(http_request: Request):
                             )
 
                         if stop_state.matched is not None:
+                            close = getattr(token_iter, "close", None)
+                            token_iter = None
+                            if callable(close):
+                                try:
+                                    close()
+                                except Exception:
+                                    logger.debug("Failed to close the stopped token stream", exc_info=True)
                             break
                         if getattr(token, "finish_reason", None):
                             finish_reason = token.finish_reason
@@ -1072,12 +1083,14 @@ async def anthropic_messages_endpoint(http_request: Request):
 
             if runtime.response_generator is not None:
 
+                worker = runtime.response_generator
+
                 def _blocking_generate():
                     metrics = GenerationMetrics()
                     text = ""
                     ot = 0
                     fr = None
-                    ctx, token_iter = runtime.response_generator.generate(
+                    ctx, token_iter = worker.generate(
                         prompt=formatted_prompt,
                         images=images if images else None,
                         audio=None,
@@ -1102,7 +1115,9 @@ async def anthropic_messages_endpoint(http_request: Request):
                     output_tokens,
                     finish_reason,
                     metrics,
-                ) = await asyncio.to_thread(_blocking_generate)
+                ) = await run_with_request_handle(
+                        http_request, worker, _blocking_generate
+                    )
             else:
                 result = generate(
                     model=model,

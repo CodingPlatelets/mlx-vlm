@@ -7,8 +7,11 @@ Adapted from HuggingFace Transformers:
 """
 
 import math
+from io import BytesIO
+from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
+import mlx.core as mx
 import numpy as np
 from PIL import Image
 from transformers.feature_extraction_utils import BatchFeature
@@ -22,6 +25,7 @@ from transformers.processing_utils import ImagesKwargs, ProcessorMixin
 from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
 from transformers.video_processing_utils import BaseVideoProcessor
 
+from ... import macos_image_accel
 from ..base import load_chat_template, to_mlx
 
 _IMAGE_PROCESSOR_KWARGS = {
@@ -352,6 +356,11 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         images = _flatten_images(images)
         return [_to_numpy_image(img) for img in images]
 
+    def supports_encoded_images(self):
+        return macos_image_accel.available() and (
+            not self.do_normalize or len(self.image_mean) == len(self.image_std) == 3
+        )
+
     @staticmethod
     def _resize_kwargs(options):
         overrides = {k: options[k] for k in _IMAGE_PROCESSOR_KWARGS if k in options}
@@ -445,10 +454,46 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         flatten = patches.reshape(1, grid_t * grid_h * grid_w, C * tps * ps * ps)
         return flatten[0], [grid_t, grid_h, grid_w]
 
-    def __call__(self, images, **kwargs):
+    def __call__(self, images, *, _use_metal=False, **kwargs):
         images = _flatten_images(images)
-        imgs = []
+        all_patches = []
+        all_thw = []
+        image_kwargs = self._resize_kwargs(kwargs)
+        use_metal = _use_metal and self.supports_encoded_images()
+        if use_metal:
+            config = (
+                self.patch_size,
+                self.merge_size,
+                self.temporal_patch_size,
+                self.rescale_factor if self.do_rescale else 1.0,
+                tuple(self.image_mean) if self.do_normalize else (0.0,) * 3,
+                tuple(self.image_std) if self.do_normalize else (1.0,) * 3,
+                self.min_pixels,
+                self.max_pixels,
+                tuple(sorted(image_kwargs.items())),
+            )
+
+            def resolve_size(height, width):
+                return self._resolved_size(
+                    height, width, self.patch_size * self.merge_size, **image_kwargs
+                )
+
         for img in images:
+            if use_metal and isinstance(img, (str, Path, BytesIO)):
+                from ...utils import load_image
+
+                encoded = macos_image_accel.encoded_image_bytes(img)
+                result = (
+                    macos_image_accel.prepare_encoded_image(encoded, config, resolve_size)
+                    if encoded is not None
+                    else None
+                )
+                if result is not None:
+                    patches, thw = result
+                    all_patches.append(patches)
+                    all_thw.append(thw)
+                    continue
+                img = load_image(BytesIO(encoded) if encoded is not None else img)
             if isinstance(img, np.ndarray) and img.ndim == 3:
                 # numpy images may arrive channels-last (HF convention); only treat
                 # them as CHW when the layout inference says so.
@@ -456,16 +501,19 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
                     img = np.transpose(img, (2, 0, 1))
             else:
                 img = _to_numpy_image(img)
-            imgs.append(img)
-        all_patches = []
-        all_thw = []
-        image_kwargs = self._resize_kwargs(kwargs)
-        for v in imgs:
-            patches, thw = self._process_one(v, **image_kwargs)
+            patches, thw = self._process_one(img, **image_kwargs)
             all_patches.append(patches)
             all_thw.append(thw)
+        if len(all_patches) == 1:
+            pixel_values = all_patches[0]
+        elif any(isinstance(p, mx.array) for p in all_patches):
+            pixel_values = mx.concatenate(
+                [p if isinstance(p, mx.array) else mx.array(p) for p in all_patches]
+            )
+        else:
+            pixel_values = np.concatenate(all_patches, axis=0)
         return {
-            "pixel_values": np.concatenate(all_patches, axis=0),
+            "pixel_values": pixel_values,
             "image_grid_thw": np.array(all_thw, dtype=np.int64),
         }
 
@@ -803,6 +851,11 @@ class Qwen3VLProcessor(ProcessorMixin):
     def check_argument_for_proper_class(self, argument_name, argument):
         return type(argument)
 
+    def supports_encoded_images(self):
+        return isinstance(self.image_processor, Qwen3VLImageProcessor) and (
+            self.image_processor.supports_encoded_images()
+        )
+
     def __init__(
         self,
         image_processor=None,
@@ -877,6 +930,8 @@ class Qwen3VLProcessor(ProcessorMixin):
         image_kwargs = _pop_image_processor_kwargs(kwargs)
 
         if images is not None:
+            if isinstance(self.image_processor, Qwen3VLImageProcessor):
+                image_kwargs["_use_metal"] = kwargs.get("return_tensors") == "mlx"
             image_inputs = self.image_processor(images=images, **image_kwargs)
             image_grid_thw = image_inputs["image_grid_thw"]
         else:

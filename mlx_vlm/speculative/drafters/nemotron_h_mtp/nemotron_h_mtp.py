@@ -47,6 +47,13 @@ class NemotronHMTPDraftModel(AutoregressiveMTPDraftModel):
     def make_cache(self):
         return [KVCache() for layer in self.layers if layer.block_type == "*"]
 
+    def validate_prompt_hidden(self, input_ids, hidden):
+        if input_ids.shape[1] != hidden.shape[1]:
+            raise ValueError(
+                "Nemotron MTP requires one hidden state per prompt token. "
+                "For video requests, set video_pruning_rate=0."
+            )
+
     def prefill_from_target_hidden(
         self,
         input_ids,
@@ -56,11 +63,7 @@ class NemotronHMTPDraftModel(AutoregressiveMTPDraftModel):
         token_dtype=mx.int32,
         greedy=False,
     ):
-        if input_ids.shape[1] != hidden.shape[1]:
-            raise ValueError(
-                "Nemotron MTP requires one hidden state per prompt token. "
-                "For video requests, set video_pruning_rate=0."
-            )
+        self.validate_prompt_hidden(input_ids, hidden)
         return super().prefill_from_target_hidden(
             input_ids, hidden, bonus_token, sampler, token_dtype, greedy
         )

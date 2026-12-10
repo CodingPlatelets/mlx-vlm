@@ -2,11 +2,17 @@
 
 import os
 from functools import lru_cache
+from itertools import accumulate
 
 import mlx.core as mx
 
 VERIFY_TOKENS = 4
-DEFAULT_WINDOW = 16
+DEFAULT_WINDOW = 32
+_PROJECTED_SHAPE = (16, 32, 128, 128)
+# Leave room in Metal's 31 buffer slots for the checkpoint, chunk ends,
+# five verifier inputs, optional mask, and three outputs.
+_MAX_HISTORY_CHUNKS = 20
+_HISTORY_BINDINGS = (1, 2, 4, 8, 12, 16, _MAX_HISTORY_CHUNKS)
 
 
 def replay_window():
@@ -113,25 +119,58 @@ inline void verify_transition(
 """
 
 
+def _history_inputs(chunks):
+    return ["ends", *(f"chunk_{i}" for i in range(chunks))] if chunks else []
+
+
+def _history_source(chunks, capacity, batched):
+    """Build one threadgroup-local record address per committed token."""
+    if not chunks:
+        return ""
+    batch_offset = "size_t(b) * 4 * words + " if batched else ""
+    choices = []
+    for i in range(chunks):
+        begin = f"ends[{i - 1}]" if i else "0"
+        choices.append(
+            f"if (record_id < ends[{i}]) {{\n"
+            f"    records[record_id] = chunk_{i} + "
+            f"({batch_offset}(record_id - {begin}) * words);\n"
+            "}\n"
+        )
+    return f"""
+        const uint h = ends[{chunks - 1}];
+        device const uint* threadgroup records[{capacity}];
+        const uint record_id = thread_index_in_threadgroup;
+        {" else ".join(choices)}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    """
+
+
 @lru_cache(maxsize=None)
-def _kernel(verify, flush, masked, history, staged):
-    inputs = ["checkpoint", *(["packed", "h"] if history else [])]
+def _kernel(verify, flush, masked, chunks, staged, batched=False):
+    inputs = ["checkpoint", *_history_inputs(chunks)]
     outputs = ["state_out"] if flush else []
     source = r"""
         uint lane = thread_index_in_simdgroup;
         uint row = thread_position_in_grid.y;
-        uint hv = thread_position_in_grid.z;
+        uint hv = thread_position_in_grid.z % Hv;
         uint hk = hv / (Hv / Hk);
         constexpr uint N = Dk / 32;
         constexpr uint words = (Hk * Dk / 2 + Hv * Dv + 2 * Hv + 3) & ~3u;
-        uint offset = (hv * Dv + row) * Dk + lane * N;
+    """
+    source += (
+        "uint b = thread_position_in_grid.z / Hv;\n"
+        if batched else "constexpr uint b = 0;\n"
+    )
+    source += _history_source(chunks, 32 if staged else chunks * VERIFY_TOKENS, batched)
+    source += r"""
+        size_t offset = ((size_t(b) * Hv + hv) * Dv + row) * Dk + lane * N;
         float s[N];
         #pragma unroll
         for (uint i = 0; i < N; ++i) {
             s[i] = checkpoint[offset + i];
         }
     """
-    source += "uint prefix = h;" if history and not flush else "uint prefix = 0;"
     if staged:
         source += r"""
 
@@ -140,20 +179,20 @@ def _kernel(verify, flush, masked, history, staged):
             uint group_row = thread_position_in_threadgroup.y;
             uint base_row = row - group_row;
             uint tid = group_row * 32 + lane;
-            threadgroup vec<InT, 4> keys[16 * 32];
-            threadgroup float delta[16 * ROWS];
-            threadgroup float decay[16];
+            threadgroup vec<InT, 4> keys[32 * 32];
+            threadgroup float delta[32 * ROWS];
+            threadgroup float decay[32];
             for (uint i = tid; i < h * 32; i += ROWS * 32) {
                 auto record = reinterpret_cast<device const vec<InT, 4>*>(
-                    packed + (i / 32) * words);
+                    records[i / 32]);
                 keys[i] = record[hk * 32 + i % 32];
             }
             if (tid < h) {
-                decay[tid] = as_type<float>(packed[tid * words + G + hv]);
+                decay[tid] = as_type<float>(records[tid][G + hv]);
             }
-            if (tid < h * ROWS) {
-                delta[tid] = as_type<float>(packed[(tid / ROWS) * words + U +
-                                                   hv * Dv + base_row + tid % ROWS]);
+            for (uint i = tid; i < h * ROWS; i += ROWS * 32) {
+                delta[i] = as_type<float>(
+                    records[i / ROWS][U + hv * Dv + base_row + i % ROWS]);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float4 state(s[0], s[1], s[2], s[3]);
@@ -164,11 +203,11 @@ def _kernel(verify, flush, masked, history, staged):
             }
             s[0] = state.x; s[1] = state.y; s[2] = state.z; s[3] = state.w;
         """
-    elif history:
+    elif chunks:
         source += r"""
             for (uint i = 0; i < h; ++i) {
                 replay_transition<InT, Hk, Hv, Dk, Dv>(
-                    s, packed + i * words, hk, hv, row, lane);
+                    s, records[i], hk, hv, row, lane);
             }
         """
     if flush:
@@ -183,28 +222,22 @@ def _kernel(verify, flush, masked, history, staged):
         if masked:
             inputs.append("mask")
         outputs += ["y", "new_records"]
-        if history and not flush:
-            source += r"""
-                uint index = (hv * Dv + row) * 32 + lane;
-                constexpr uint threads = Hv * Dv * 32;
-                auto src = reinterpret_cast<device const uint4*>(packed);
-                auto dst = reinterpret_cast<device uint4*>(new_records);
-                for (uint i = index; i < prefix * (words / 4); i += threads) {
-                    dst[i] = src[i];
-                }
-            """
         for t in range(VERIFY_TOKENS):
-            valid = f"mask[{t}]" if masked else "true"
+            valid = f"mask[b * {VERIFY_TOKENS} + {t}]" if masked else "true"
             source += f"""
+                size_t step{t} = size_t(b) * {VERIFY_TOKENS} + {t};
                 verify_transition<InT, Hk, Hv, Dk, Dv>(
-                    s, q + ({t} * Hk + hk) * Dk, k + ({t} * Hk + hk) * Dk,
-                    v + ({t} * Hv + hv) * Dv, float(g[{t} * Hv + hv]),
-                    float(beta[{t} * Hv + hv]), {valid},
-                    y + ({t} * Hv + hv) * Dv, new_records + (prefix + {t}) * words,
+                    s, q + (step{t} * Hk + hk) * Dk, k + (step{t} * Hk + hk) * Dk,
+                    v + (step{t} * Hv + hv) * Dv, float(g[step{t} * Hv + hv]),
+                    float(beta[step{t} * Hv + hv]), {valid},
+                    y + (step{t} * Hv + hv) * Dv, new_records + step{t} * words,
                     hk, hv, row, lane);
             """
     return mx.fast.metal_kernel(
-        name=f"qwen4_gdn_replay_{int(verify)}{int(flush)}{int(masked)}{int(history)}{int(staged)}",
+        name=(
+            f"qwen4_gdn_replay_{int(verify)}{int(flush)}{int(masked)}"
+            f"_{chunks}_{int(staged)}{int(batched)}"
+        ),
         input_names=inputs,
         output_names=outputs,
         header=_HEADER,
@@ -213,14 +246,16 @@ def _kernel(verify, flush, masked, history, staged):
 
 
 @lru_cache(maxsize=None)
-def _projected_kernel(masked, history):
+def _projected_kernel(masked, chunks, batched=False):
     # ReplaySSM Eqs. 9–11. Each threadgroup shares decay-weighted Gram
     # matrices across 64 value rows. The solve uses eight projections
     # (four keys and four queries) and four causal corrections.
-    valid = "mask[(t)]" if masked else "true"
+    valid = "mask[b * 4 + (t)]" if masked else "true"
     source = f"#define GDN_VALID(t) {valid}\n"
-    if not history:
-        source += "constexpr uint h = 0; device const uint* packed = nullptr;\n"
+    source += (
+        "const uint b = threadgroup_position_in_grid.z / 32;\n"
+        if batched else "constexpr uint b = 0;\n"
+    )
     source += r"""
     constexpr uint D = 128;
     constexpr uint Hk = 16;
@@ -229,17 +264,23 @@ def _projected_kernel(masked, history):
     constexpr uint G = U + Hv * D;
     constexpr uint words = G + 2 * Hv;
     constexpr uint tile = 64;
-    constexpr uint threads = 256;
-    constexpr uint cap = 16;
+    constexpr uint cap = 32;
     uint tid = thread_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
     uint sg = simdgroup_index_in_threadgroup;
     uint row_base = threadgroup_position_in_grid.y * tile;
-    uint hv = threadgroup_position_in_grid.z;
+    uint hv = threadgroup_position_in_grid.z % Hv;
     uint hk = hv / 2;
     uint t = sg % 4;
     uint d = lane * 4;
-    uint offset = (t * Hk + hk) * D + d;
+    const size_t key_base = size_t(b) * 4 * Hk * D + hk * D + d;
+    const size_t value_base = size_t(b) * 4 * Hv * D + hv * D;
+    const size_t gate_base = size_t(b) * 4 * Hv + hv;
+    const size_t offset = key_base + t * Hk * D;
+    auto next = new_records + size_t(b) * 4 * words;
+    """
+    source += _history_source(chunks, "cap", batched) if chunks else "constexpr uint h = 0;\n"
+    source += r"""
     threadgroup float projection[D * 8];
     threadgroup float previous_terms[cap * 8];
     threadgroup float draft_terms[4 * 8];
@@ -247,34 +288,32 @@ def _projected_kernel(masked, history):
     threadgroup float projected[tile * 8];
 
     auto p = sg < 4 ? k : q;
-    float4 p_value = float4(*reinterpret_cast<device const vec<InT,4>*>(p + offset));
+    float4 p_value = float4(vec<InT, 4>(
+        *reinterpret_cast<device const packed_vec<InT, 4>*>(p + offset)));
 
-    uint copy_idx = (hv * (D / tile) + row_base / tile) * threads + tid;
-    for (uint i = copy_idx; i < h * (words / 4); i += Hv * (D / tile) * threads) {
-        auto src = reinterpret_cast<device const uint4*>(packed);
-        auto dst = reinterpret_cast<device uint4*>(new_records);
-        dst[i] = src[i];
-    }
-    for (uint i = tid; i < cap * tile; i += threads) {
+    """ + (r"""
+    uint padded_h = (h + 7) & ~7u;
+    for (uint i = tid; i < padded_h * tile; i += 256) {
         uint j = i / tile;
         uint row = row_base + i % tile;
         packed_u[i] = j < h
-            ? as_type<float>(packed[j * words + U + hv * D + row])
+            ? as_type<float>(records[j][U + hv * D + row])
             : 0.0f;
     }
+    """ if chunks else "") + r"""
 
     if (row_base == 0) {
         uint index = hk * (D / 2) + lane * 2;
         if (sg < 4 && (hv % 2) == 0) {
-            auto src = reinterpret_cast<device const uint2*>(k + offset);
-            auto dst = reinterpret_cast<device uint2*>(new_records + (h + t) * words + index);
-            *dst = GDN_VALID(t) ? *src : uint2(0);
+            auto src = reinterpret_cast<device const packed_ushort4*>(k + offset);
+            auto dst = reinterpret_cast<device uint2*>(next + t * words + index);
+            *dst = GDN_VALID(t) ? as_type<uint2>(ushort4(*src)) : uint2(0);
         }
         if (lane == 0 && sg < 4) {
-            auto out = new_records + (h + t) * words + G;
+            auto out = next + t * words + G;
             bool valid = GDN_VALID(t);
-            out[hv] = as_type<uint>(valid ? float(g[t * Hv + hv]) : 1.0f);
-            out[Hv + hv] = as_type<uint>(valid ? float(beta[t * Hv + hv]) : 0.0f);
+            out[hv] = as_type<uint>(valid ? float(g[gate_base + t * Hv]) : 1.0f);
+            out[Hv + hv] = as_type<uint>(valid ? float(beta[gate_base + t * Hv]) : 0.0f);
         }
     }
     // Walk backwards to form the decay from each correction to t.
@@ -282,29 +321,31 @@ def _projected_kernel(masked, history):
     float decay = 1.0f;
     for (int j = int(t); j >= 0; --j) {
         if (GDN_VALID(j)) {
-            auto p_key = reinterpret_cast<device const vec<InT,4>*>(k + (j * Hk + hk) * D + d);
-            float dot_v = simd_sum(dot(float4(*p_key), p_value));
+            auto p_key = reinterpret_cast<device const packed_vec<InT, 4>*>(k + key_base + j * Hk * D);
+            float dot_v = simd_sum(dot(float4(vec<InT, 4>(*p_key)), p_value));
             if (lane == 0) draft_terms[j * 8 + sg] = dot_v * decay;
-            decay *= float(g[j * Hv + hv]);
+            decay *= float(g[gate_base + j * Hv]);
         } else if (lane == 0) {
             draft_terms[j * 8 + sg] = 0.0f;
         }
     }
 
+    """ + (r"""
     for (int j = int(h) - 1; j >= 0; --j) {
-        auto rec = packed + uint(j) * words;
+        auto rec = records[j];
         auto key = reinterpret_cast<device const vec<InT,4>*>(rec + hk * (D / 2) + lane * 2);
         float gram = simd_sum(dot(float4(*key), p_value));
         if (lane == 0) previous_terms[j * 8 + sg] = gram * decay;
         decay *= as_type<float>(rec[G + hv]);
     }
-    for (uint j = h + lane; j < cap; j += 32) previous_terms[j * 8 + sg] = 0.0f;
+    for (uint j = h + lane; j < padded_h; j += 32) previous_terms[j * 8 + sg] = 0.0f;
+    """ if chunks else "") + r"""
     for (uint i = 0; i < 4; ++i) projection[(d + i) * 8 + sg] = p_value[i] * decay;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // [S_ckpt | U_committed] times the joined 8-column projection.
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
-    auto state = checkpoint + (hv * D + row_base + sg * 8) * D;
+    auto state = checkpoint + ((size_t(b) * Hv + hv) * D + row_base + sg * 8) * D;
     #pragma unroll
     for (uint col = 0; col < D; col += 8) {
         simdgroup_float8x8 lhs, rhs;
@@ -329,7 +370,7 @@ def _projected_kernel(masked, history):
         #pragma unroll
         for (uint s = 0; s < 4; ++s) {
             if (GDN_VALID(s)) {
-                uint vo = (s * Hv + hv) * D + row;
+                size_t vo = value_base + s * Hv * D + row;
                 float mem = pp[s];
                 float out = pp[4 + s];
                 #pragma unroll
@@ -337,22 +378,22 @@ def _projected_kernel(masked, history):
                     mem = fma(corrections[j], draft_terms[j * 8 + s], mem);
                     out = fma(corrections[j], draft_terms[j * 8 + 4 + s], out);
                 }
-                float u = (float(v[vo]) - mem) * float(beta[s * Hv + hv]);
+                float u = (float(v[vo]) - mem) * float(beta[gate_base + s * Hv]);
                 corrections[s] = u;
                 y[vo] = InT(fma(u, draft_terms[s * 8 + 4 + s], out));
             } else {
                 corrections[s] = 0.0f;
-                y[(s * Hv + hv) * D + row] = InT(0);
+                y[value_base + s * Hv * D + row] = InT(0);
             }
-            new_records[(h + s) * words + U + hv * D + row] = as_type<uint>(corrections[s]);
+            next[s * words + U + hv * D + row] = as_type<uint>(corrections[s]);
         }
     }
     """
     return mx.fast.metal_kernel(
-        name=f"qwen4_gdn_projected_{int(masked)}{int(history)}",
+        name=f"qwen4_gdn_projected_{int(masked)}_{chunks}_{int(batched)}",
         input_names=[
             "checkpoint",
-            *(["packed", "h"] if history else []),
+            *_history_inputs(chunks),
             "q",
             "k",
             "v",
@@ -366,77 +407,101 @@ def _projected_kernel(masked, history):
     )
 
 
+def _run_replay(checkpoint, records, input_dtype, hk, flush, verify=(), mask=None):
+    # Highly rejected rounds can exhaust Metal's direct buffer slots before
+    # the token window fills. Fold older chunks into an intermediate B0 while
+    # preserving the committed history and cursor for rollback.
+    while len(records) > _MAX_HISTORY_CHUNKS:
+        (checkpoint,) = _run_replay(
+            checkpoint, records[:_MAX_HISTORY_CHUNKS], input_dtype, hk, flush=True
+        )
+        records = records[_MAX_HISTORY_CHUNKS:]
+
+    batch, hv, dv, dk = checkpoint.shape
+    ends = tuple(accumulate(keep for _, keep in records))
+    h = ends[-1] if ends else 0
+    inputs = [checkpoint]
+    chunks = 0
+    if records:
+        chunks = next(n for n in _HISTORY_BINDINGS if n >= len(records))
+        pad = chunks - len(records)
+        inputs.append(mx.array(ends + (h,) * pad, dtype=mx.uint32))
+        inputs.extend(array for array, _ in records)
+        inputs.extend([records[-1][0]] * pad)
+    inputs.extend(verify)
+    if mask is not None:
+        inputs.append(mask)
+    shapes = [checkpoint.shape] if flush else []
+    dtypes = [mx.float32] if flush else []
+    if verify:
+        words = (hk * dk // 2 + hv * dv + 2 * hv + 3) & ~3
+        record_shape = (VERIFY_TOKENS, words)
+        if batch > 1:
+            record_shape = (batch, *record_shape)
+        shapes += [(batch, VERIFY_TOKENS, hv, dv), record_shape]
+        dtypes += [input_dtype, mx.uint32]
+    if verify and not flush and h <= 32 and (hk, hv, dk, dv) == _PROJECTED_SHAPE:
+        return _projected_kernel(mask is not None, chunks, batch > 1)(
+            inputs=inputs,
+            template=[("InT", input_dtype)],
+            grid=(256, 2, batch * hv),
+            threadgroup=(256, 1, 1),
+            output_shapes=shapes,
+            output_dtypes=dtypes,
+        )
+    rows = 16 if dv % 16 == 0 else 4
+    staged = 5 <= h <= 32 and dk == 128
+    return _kernel(bool(verify), flush, mask is not None, chunks, staged, batch > 1)(
+        inputs=inputs,
+        template=[
+            ("InT", input_dtype),
+            ("Hk", hk),
+            ("Hv", hv),
+            ("Dk", dk),
+            ("Dv", dv),
+            ("ROWS", rows),
+        ],
+        grid=(32, dv, batch * hv),
+        threadgroup=(32, rows, 1),
+        output_shapes=shapes,
+        output_dtypes=dtypes,
+    )
+
+
 class _ReplayRow:
-    """One checkpoint and a token-major B1 buffer with a committed cursor."""
+    """One checkpoint and immutable B1 chunks with accepted prefix lengths."""
 
     def __init__(self, checkpoint):
         self.checkpoint = checkpoint
-        self.records = None
+        self.records = ()
         self.length = 0
         self.pending = None
         self.before_flush = ()
         self.input_dtype = None
         self.key_heads = None
 
-    def _run(self, records, h, flush, verify=(), mask=None):
-        _, hv, dv, dk = self.checkpoint.shape
-        hk = self.key_heads
-        words = (hk * dk // 2 + hv * dv + 2 * hv + 3) & ~3
-        inputs = [self.checkpoint, *([records, h] if h else []), *verify]
-        if mask is not None:
-            inputs.append(mask)
-        shapes = [self.checkpoint.shape] if flush else []
-        dtypes = [mx.float32] if flush else []
-        if verify:
-            prefix = 0 if flush else h
-            shapes += [(1, VERIFY_TOKENS, hv, dv), (prefix + VERIFY_TOKENS, words)]
-            dtypes += [self.input_dtype, mx.uint32]
-        rows = 16 if dv % 16 == 0 else 4
-        staged = 5 <= h <= 16 and dk == 128
-        if verify and not flush and h <= 16 and (hk, hv, dk, dv) == (16, 32, 128, 128):
-            return _projected_kernel(mask is not None, bool(h))(
-                inputs=inputs,
-                template=[("InT", self.input_dtype)],
-                grid=(256, 2, hv),
-                threadgroup=(256, 1, 1),
-                output_shapes=shapes,
-                output_dtypes=dtypes,
-            )
-        return _kernel(bool(verify), flush, mask is not None, bool(h), staged)(
-            inputs=inputs,
-            template=[
-                ("InT", self.input_dtype),
-                ("Hk", hk),
-                ("Hv", hv),
-                ("Dk", dk),
-                ("Dv", dv),
-                ("ROWS", rows),
-            ],
-            grid=(32, dv, hv),
-            threadgroup=(32, rows, 1),
-            output_shapes=shapes,
-            output_dtypes=dtypes,
+    def _run(self, records, flush, verify=(), mask=None):
+        return _run_replay(
+            self.checkpoint, records, self.input_dtype, self.key_heads, flush, verify, mask
         )
 
     def verify(self, window, inputs, mask):
         self.input_dtype = inputs[0].dtype
         self.key_heads = inputs[0].shape[2]
         flush = self.length + VERIFY_TOKENS > window
-        outputs = self._run(self.records, self.length, flush, inputs, mask)
+        outputs = self._run(self.records, flush, inputs, mask)
         if flush:
             self.before_flush = (self.checkpoint, self.records, self.length)
             self.checkpoint, *outputs = outputs
             self.length = 0
-            self.records = None
+            self.records = ()
         output, self.pending = outputs
         return output
 
     def materialize(self):
         if self.length:
-            (self.checkpoint,) = self._run(self.records, self.length, flush=True)
-            self.records = None
-            if self.pending is not None:
-                self.pending = self.pending[self.length :]
+            (self.checkpoint,) = self._run(self.records, flush=True)
+            self.records = ()
             self.length = 0
         return self.checkpoint
 
@@ -446,9 +511,8 @@ class GDNReplay:
 
     A record packs activation-precision keys and FP32 corrections and gates.
     The correction already includes beta, which is also stored for inspection.
-    Each non-flush dispatch carries over the compact committed prefix into
-    its new B1 output because MLX custom kernels allocate immutable outputs.
-    Rejection moves the committed cursor without dispatching a kernel.
+    Each verify dispatch writes a fresh four-record B1 chunk. Commit appends
+    an accepted prefix by reference, and abort discards the tentative chunk.
     """
 
     def __init__(self, checkpoint, window=DEFAULT_WINDOW):
@@ -460,6 +524,12 @@ class GDNReplay:
             _ReplayRow(checkpoint if batch == 1 else checkpoint[b : b + 1])
             for b in range(batch)
         ]
+        self._batched_checkpoint = (
+            checkpoint, tuple(row.checkpoint for row in self._rows)
+        )
+        self._batched_records = ()
+        self._batched_pending = None
+        self._batched_flush = None
 
     @property
     def lengths(self):
@@ -475,6 +545,12 @@ class GDNReplay:
 
     @property
     def checkpoint(self):
+        if self._batched_flush is not None:
+            return self._batched_flush
+        if self._batched_checkpoint is not None and not any(
+            row.before_flush for row in self._rows
+        ):
+            return self._batched_checkpoint[0]
         return self._join([row.checkpoint for row in self._rows])
 
     @property
@@ -484,9 +560,12 @@ class GDNReplay:
             for row in self._rows
             for array in (
                 row.checkpoint,
-                row.records,
                 row.pending,
-                *row.before_flush[:2],
+                *(record for record, _ in row.records),
+                *(
+                    (row.before_flush[0], *(record for record, _ in row.before_flush[1]))
+                    if row.before_flush else ()
+                ),
             )
             if array is not None
         )
@@ -505,6 +584,28 @@ class GDNReplay:
             and row.checkpoint.shape == (1, *v.shape[2:], q.shape[-1])
         )
 
+    def _verify_batch(self, inputs, mask, h):
+        q = inputs[0]
+        hk = q.shape[2]
+        checkpoint = self._batched_checkpoint[0]
+        flush = h + VERIFY_TOKENS > self.window
+        outputs = _run_replay(
+            checkpoint, self._batched_records, q.dtype, hk, flush, inputs, mask
+        )
+        if flush:
+            self._batched_flush, *outputs = outputs
+        output, records = outputs
+        self._batched_pending = records
+        for b, row in enumerate(self._rows):
+            if self._batched_flush is not None:
+                row.before_flush = (row.checkpoint, row.records, row.length)
+                row.checkpoint = self._batched_flush[b : b + 1]
+                row.records = ()
+                row.length = 0
+            row.input_dtype, row.key_heads = q.dtype, hk
+            row.pending = records[b]
+        return output
+
     def verify(self, q, k, v, g, beta, mask=None):
         if self.pending:
             raise RuntimeError("Commit or abort the active GDN replay first.")
@@ -512,6 +613,15 @@ class GDNReplay:
         if len(self._rows) == 1:
             return self._rows[0].verify(self.window, inputs, mask)
         try:
+            h = self._rows[0].length
+            if (
+                self._batched_checkpoint is not None
+                and self._batched_records is not None
+                and (q.shape[2], v.shape[2], q.shape[3], v.shape[3]) == _PROJECTED_SHAPE
+            ):
+                # Both inputs already have a batch allocation. Keep ragged
+                # histories on the row path instead of copying B0 to join them.
+                return self._verify_batch(inputs, mask, h)
             return self._join(
                 [
                     row.verify(
@@ -536,10 +646,31 @@ class GDNReplay:
         ):
             raise ValueError("Invalid commit for the active GDN replay.")
         for row, keep in zip(self._rows, lengths):
-            row.length += keep
-            row.records = row.pending if row.length else None
+            if keep:
+                row.length += keep
+                row.records += ((row.pending, keep),)
             row.pending = None
             row.before_flush = ()
+        if self._batched_flush is not None:
+            self._batched_checkpoint = (
+                self._batched_flush, tuple(row.checkpoint for row in self._rows)
+            )
+            self._batched_flush = None
+            self._batched_records = ()
+        elif self._batched_checkpoint is not None and any(
+            row.checkpoint is not state
+            for row, state in zip(self._rows, self._batched_checkpoint[1])
+        ):
+            self._batched_checkpoint = None
+            self._batched_records = None
+        if any(lengths):
+            if self._batched_pending is not None and all(
+                keep == lengths[0] for keep in lengths
+            ):
+                self._batched_records += ((self._batched_pending, lengths[0]),)
+            else:
+                self._batched_records = None
+        self._batched_pending = None
 
     def abort(self):
         """Discard the tentative records, including a lazy flush if it failed."""
@@ -548,9 +679,15 @@ class GDNReplay:
                 row.checkpoint, row.records, row.length = row.before_flush
                 row.before_flush = ()
             row.pending = None
+        self._batched_pending = None
+        self._batched_flush = None
 
     def materialize(self):
         """Fold committed transitions into B0, leaving tentative records intact."""
+        if any(row.length for row in self._rows):
+            self._batched_checkpoint = None
+            self._batched_records = None
+            self._batched_pending = None
         return self._join([row.materialize() for row in self._rows])
 
     def preview(self):
@@ -559,7 +696,7 @@ class GDNReplay:
             return self.materialize()
         return self._join(
             [
-                row._run(row.pending, row.length + VERIFY_TOKENS, flush=True)[0]
+                row._run((*row.records, (row.pending, VERIFY_TOKENS)), flush=True)[0]
                 for row in self._rows
             ]
         )

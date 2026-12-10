@@ -51,6 +51,24 @@ def _apply_thinking_budget(
     return accepted, token_rows
 
 
+def _stop_speculative_rows(accepted, token_rows, stop_check, row_indices, uniform):
+    """Keep a stop token as the terminal emission, outside the retained prefix."""
+    if stop_check is None:
+        return accepted, token_rows
+    accepted, token_rows = list(accepted), list(token_rows)
+    for row, (index, tokens) in enumerate(zip(row_indices, token_rows)):
+        for position, token in enumerate(tokens):
+            if stop_check(index, token):
+                accepted[row] = min(accepted[row], position)
+                token_rows[row] = tokens[:position + 1]
+                break
+    if uniform:
+        keep = min(accepted)
+        accepted = [keep] * len(accepted)
+        token_rows = [tokens[:keep + 1] for tokens in token_rows]
+    return accepted, token_rows
+
+
 def verify_forward(model, inputs, cache, **kwargs):
     """Run ordinary short-block forwards inside one cache transaction."""
     transaction = start_speculative_cache(cache, inputs.shape[1])
@@ -389,12 +407,13 @@ def _requires_uniform_batch_acceptance(
 def _record_speculative_round(
     draft_model: nn.Module, accepted: float, draft_count: int
 ) -> None:
-    draft_model.accept_lens.append(accepted)
-    if hasattr(draft_model, "draft_lens"):
-        draft_model.draft_lens.append(int(draft_count))
-    # Monotonic lifetime counters for per-request attribution. Unlike the
-    # ``accept_lens`` history, these survive ``reset()`` between requests,
-    # so callers can snapshot-and-diff across a request's lifetime.
+    for name, value in (("accept_lens", accepted), ("draft_lens", int(draft_count))):
+        history = getattr(draft_model, name, None)
+        if history is not None:
+            history.append(value)
+            if len(history) > 128:
+                del history[:-128]
+    # Lifetime totals stay independent of the adaptive controller's history.
     draft_model.speculative_total_rounds = (
         getattr(draft_model, "speculative_total_rounds", 0) + 1
     )

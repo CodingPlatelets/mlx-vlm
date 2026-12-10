@@ -1478,7 +1478,7 @@ def resize_image(img, max_size):
 
 
 def process_image(img, resize_shape, image_processor):
-    if isinstance(img, str):
+    if isinstance(img, (str, Path, BytesIO)):
         img = load_image(img)
     if hasattr(img, "mode") and img.mode != "RGB":
         img = img.convert("RGB")
@@ -2097,7 +2097,18 @@ def prepare_inputs(
         image_processor = (
             processor.image_processor if hasattr(processor, "image_processor") else None
         )
-        images = [process_image(img, resize_shape, image_processor) for img in images]
+        can_defer_decode = (
+            resize_shape is None
+            and (len(images) == 1 or not pad_to_uniform_size)
+            and return_tensors == "mlx"
+            and getattr(processor, "supports_encoded_images", lambda: False)()
+        )
+        images = [
+            img
+            if can_defer_decode and isinstance(img, (str, Path, BytesIO))
+            else process_image(img, resize_shape, image_processor)
+            for img in images
+        ]
 
         # Use a fixed input size only when the processor declares dimensions.
         # Otherwise pad to the largest image and let the processor size it.

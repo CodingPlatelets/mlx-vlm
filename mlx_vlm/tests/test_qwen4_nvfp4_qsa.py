@@ -13,12 +13,15 @@ from mlx_vlm.apc import (
     snapshot_prompt_cache_row,
 )
 from mlx_vlm.models.base import slice_kv_sequence
+from mlx_vlm.models.qwen4_exp import qsa_kernel
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpQSAIndexer
 from mlx_vlm.models.qwen4_exp.qsa_kernel import (
     QSAExecutionPlan,
+    _decode_splits,
     _prefill_pairs,
     _unpruned_prefill,
     qsa_sparse_attention,
+    rank_index_blocks,
     score_index_blocks,
     select_index_blocks,
     select_qsa_execution_plan,
@@ -140,7 +143,9 @@ class QSAKVCacheTests(unittest.TestCase):
         expected = [batch.extract(i) for i in range(2)]
         speculation.commit([1, 3])
         self.assertEqual(batch.offset.tolist(), [8, 10])
-        self.assertEqual(batch.left_padding.tolist(), [2, 0])
+        self.assertEqual(batch.left_padding.tolist(), [0, 0])
+        self.assertEqual(batch.row_ends, (8, 10))
+        self.assertEqual(batch.index_row_ends, (8, 10))
         self.assertEqual(batch.index_offset, 10)
         self.assertEqual(batch.index_block_keys.shape[2], 1)
         for i, count in enumerate([3, 1]):
@@ -287,6 +292,36 @@ class QSAIndexerTests(unittest.TestCase):
         self.assertEqual(actual[0], list(range(525, 1_037)))
         self.assertEqual(actual[1], list(range(8)) + [-1] * 504)
 
+    def test_tied_scores_across_rank_storage_boundary(self):
+        for blocks in (16_384, 16_385):
+            for score in (0.0, -float("inf")):
+                with self.subTest(blocks=blocks, score=score):
+                    scores = mx.full((1, 3, blocks), score)
+                    counts = mx.array([[blocks, blocks - 1, 3]])
+                    self.assertEqual(select_index_blocks(scores, counts, 8).tolist()[0], [
+                        list(range(blocks - 8, blocks)),
+                        list(range(blocks - 9, blocks - 1)),
+                        [0, 1, 2, -1, -1, -1, -1, -1],
+                    ])
+
+    def test_rank_chunks_submit_without_host_joins(self):
+        blocks = 16_385
+        keys = mx.zeros((1, 1, blocks, 32), dtype=mx.bfloat16)
+        queries = mx.ones((1, 1, 5, 32), dtype=mx.bfloat16)
+        counts = mx.array([[0, 3, blocks - 1, blocks, 32]])
+        with (
+            patch.object(qsa_kernel, "_INDEX_SCORE_BUDGET_BYTES", blocks * 4 * 2),
+            patch.object(mx, "eval", side_effect=AssertionError("ranking joined the host")),
+            patch.object(mx, "async_eval", wraps=mx.async_eval) as submit,
+        ):
+            picks = rank_index_blocks(queries, keys, counts, 8)
+        self.assertEqual(submit.call_count, 3)
+        self.assertEqual(picks.tolist()[0], [
+            [-1] * 8, [0, 1, 2] + [-1] * 5,
+            list(range(blocks - 9, blocks - 1)), list(range(blocks - 8, blocks)),
+            list(range(24, 32)),
+        ])
+
     def test_ragged_pool_and_rollback_keep_indexer_selections_aligned(self):
 
 
@@ -362,6 +397,88 @@ class QSAPrefillPrecisionTests(unittest.TestCase):
             self.assertEqual(plan, QSAExecutionPlan.INDEXED_SPARSE_PREFILL)
 
 
+class QSAKernelDispatchTests(unittest.TestCase):
+    def test_prefill_query_lengths_share_metal_templates(self):
+        calls = {}
+
+        def metal_kernel(name, inputs, outputs, source, header=""):
+            def launch(**kwargs):
+                calls.setdefault(name, []).append((source, kwargs))
+                return [
+                    mx.zeros(shape, dtype=dtype)
+                    for shape, dtype in zip(kwargs["output_shapes"], kwargs["output_dtypes"])
+                ]
+            return launch
+
+        dtype = mx.bfloat16
+        prefill_lengths = (256, 512, 966, 967, 2048, 4096)
+        keys = mx.zeros((1, 1, 64, 256), dtype=dtype)
+        packed = (
+            mx.zeros((1, 1, 64, 32), dtype=mx.uint32),
+            mx.zeros((1, 1, 64, 16), dtype=mx.uint8),
+        )
+        index_keys = mx.zeros((1, 1, 16, 128), dtype=dtype)
+        with (
+            patch.object(qsa_kernel, "_metal_available", return_value=True),
+            patch.object(qsa_kernel, "_nax_available", return_value=True) as nax,
+            patch.object(qsa_kernel, "_metal_kernel", side_effect=metal_kernel),
+        ):
+            for length in (2, 4, *prefill_lengths):
+                index_queries = mx.zeros((1, 4, length, 128), dtype=dtype)
+                self.assertEqual(score_index_blocks(index_queries, index_keys).shape, (1, length, 16))
+            for length in prefill_lengths:
+                queries = mx.zeros((1, 8, length, 256), dtype=dtype)
+                ends = mx.full((1, length), 64, dtype=mx.int32)
+                blocks = mx.zeros((1, length, 2), dtype=mx.int32)
+                for supports_nax in (True, False):
+                    nax.return_value = supports_nax
+                    actual = qsa_sparse_attention(
+                        queries, keys, keys, blocks, ends, scale=0.0625, block_size=4
+                    )
+                    self.assertEqual(actual.shape, queries.shape)
+                nax.return_value = True
+                actual = qsa_sparse_attention(
+                    queries, packed, packed, blocks, ends, scale=0.0625, block_size=4
+                )
+                self.assertEqual(actual.shape, queries.shape)
+
+        for name, lengths in (
+            ("index_scores", (2, 4)),
+            ("index_scores_nax", prefill_lengths),
+            ("prefill_pair_blocks", tuple(length for length in prefill_lengths for _ in range(2))),
+            ("prefill_mma", prefill_lengths),
+            ("prefill_nax", prefill_lengths),
+            ("prefill_nax_compact", prefill_lengths),
+        ):
+            with self.subTest(kernel=name):
+                variants = calls[name]
+                self.assertEqual(len(variants), len(lengths))
+                template = variants[0][1]["template"]
+                self.assertNotIn("Q_LEN", dict(template))
+                for (source, call), length in zip(variants, lengths):
+                    self.assertEqual(call["template"], template)
+                    if name == "prefill_pair_blocks":
+                        self.assertIn("query_ends_shape[1]", source)
+                        self.assertEqual(call["inputs"][1].shape[1], length)
+                        self.assertEqual(call["grid"][1], (length + 1) // 2)
+                    else:
+                        self.assertIn("queries_shape[2]", source)
+                        self.assertEqual(call["inputs"][0].shape[2], length)
+                        if name == "prefill_nax_compact":
+                            self.assertEqual(call["inputs"][1].dtype, dtype)
+                            self.assertEqual(call["threadgroup"], (256, 1, 1))
+                            self.assertEqual(call["grid"][1], (length + 1) // 2)
+
+    def test_nvfp4_prefill_capacity_bounds_all_batch_rows(self):
+        keys = SimpleNamespace(shape=(3, 2, 22528, 32))
+        queries = SimpleNamespace(shape=(3, 16, 2048, 256), itemsize=2)
+        capacity, overflow = qsa_kernel._nvfp4_prefill_capacity(keys, queries, 512, 4)
+        self.assertEqual(capacity, (64 << 20) // (3 * 2 * 4 * 256 * 2 * 2))
+        self.assertTrue(overflow)
+        keys.shape = (1, 2, 22528, 32)
+        self.assertEqual(qsa_kernel._nvfp4_prefill_capacity(keys, queries, 512, 4), (5632, False))
+
+
 @unittest.skipUnless(mx.metal.is_available(), "Metal device required")
 class QSAMetalAttentionTests(unittest.TestCase):
     def _inputs(self, q_length, kv_length, packed, left_pads):
@@ -398,7 +515,7 @@ class QSAMetalAttentionTests(unittest.TestCase):
                 queries, keys, values, scale=256**-0.5, mask=mask[:, None]
             )
 
-        mask_builder = SimpleNamespace(compress_ratio=4, block_topk=512)
+        mask_builder = SimpleNamespace(compress_ratio=4, block_topk=blocks.shape[-1])
         keys, values = keys.astype(mx.float32), values.astype(mx.float32)
         outputs = []
         for start in range(0, queries.shape[2], 128):
@@ -418,7 +535,7 @@ class QSAMetalAttentionTests(unittest.TestCase):
                 values,
                 scale=256**-0.5,
                 mask=mask,
-            ).astype(mx.bfloat16)
+            ).astype(queries.dtype)
             mx.eval(expected)
             outputs.append(expected)
         return mx.concatenate(outputs, axis=2)
@@ -433,10 +550,11 @@ class QSAMetalAttentionTests(unittest.TestCase):
         delta = mx.abs(actual_f32 - expected_f32)
         near_zero = mx.maximum(mx.abs(actual_f32), mx.abs(expected_f32)) < 0.125
         allowed = (distance <= 2) | (near_zero & (delta <= 0.002))
-        self.assertTrue(
-            mx.all(mx.isfinite(actual_f32) & mx.isfinite(expected_f32) & allowed).item(),
-            f"max abs error {mx.max(delta).item()}",
-        )
+        if not mx.all(mx.isfinite(actual_f32) & mx.isfinite(expected_f32) & allowed).item():
+            self.fail(
+                f"max abs error {mx.max(delta).item()}, "
+                f"max abs error outside tolerance {mx.max(mx.where(allowed, 0, delta)).item()}"
+            )
 
     def test_prefill_plan_preserves_shared_and_pair_membership(self):
         def pairs(ids, ends):
@@ -503,6 +621,188 @@ class QSAMetalAttentionTests(unittest.TestCase):
                     else:
                         self._assert_bfloat16_parity(actual, expected)
 
+    def test_prefill_compacts_only_referenced_blocks_and_preserves_tail_counts(self):
+        # The unique set crosses bitmap words and includes a final partial
+        # physical block. Left padding changes the actual stored token rows.
+        keys, values = _kv_inputs(1, 274)
+        packs = [mx.quantize(x, group_size=16, bits=4, mode="nvfp4") for x in (keys, values)]
+        blocks = mx.array([[[0, 33], [3, 65], [0, 65], [-1, -1], [33, 65]]], dtype=mx.int32)
+        ends = mx.array([[142, 269, 274, 2, 273]], dtype=mx.int32)
+        left = mx.array([3], dtype=mx.int32)
+        planner = _prefill_pairs(blocks, ends, left, 4)
+        ckeys, cvalues, tags, prefix = qsa_kernel._prefill_nvfp4_scratch(
+            packs[0][0], packs[1][0], packs[0][1], packs[1][1], blocks, ends, left,
+            *planner, mx.bfloat16, 4, capacity=8, can_overflow=True,
+        )
+        unique = [0, 3, 33, 34, 65, 66, 67]
+        self.assertEqual(prefix.tolist(), [[2, 4, 7]])
+        for compact, packed in zip((ckeys, cvalues), packs):
+            dense = mx.dequantize(*packed, group_size=16, bits=4, mode="nvfp4", dtype=mx.bfloat16)
+            for i, block in enumerate(unique):
+                start = 3 + 4 * block
+                n = min(4, dense.shape[2] - start)
+                self.assertTrue(mx.array_equal(compact[:, :, i * 4:i * 4 + n], dense[:, :, start:start + n]).item())
+        counts = planner[1].tolist()
+        self.assertEqual([tags[i, :n].tolist() for i, n in enumerate(counts)], [
+            [4, 96, 132, 195, 288, 336],
+            [4, 260, 387],
+            [132, 260, 386],
+        ])
+
+    def test_wide_prefill_plan_preserves_sparse_pair_masks_and_chooses_width(self):
+        def pair(block, first, second):
+            return (block << 6) | (second << 3) | first
+
+        # The first group shares two blocks across all four pairs. The
+        # second has no cross-half overlap. The last group has one row.
+        pairs = [
+            [pair(1, 4, 4), pair(277, 1, 2), pair(281, 4, 0)],
+            [pair(1, 4, 4), pair(277, 2, 3)],
+            [pair(1, 4, 4), pair(277, 0, 4)],
+            [pair(1, 4, 4), pair(277, 4, 1), pair(282, 0, 3)],
+            [pair(10, 4, 4), pair(11, 2, 0)],
+            [pair(10, 4, 4), pair(11, 0, 3)],
+            [pair(20, 4, 4), pair(25, 2, 0)],
+            [pair(20, 4, 4), pair(25, 0, 1)],
+            [pair(290, 3, 0)],
+        ]
+        remapped = mx.array([tags + [0] * (3 - len(tags)) for tags in pairs], dtype=mx.int32)
+        counts = mx.array([len(tags) for tags in pairs], dtype=mx.int32)
+        prefix = mx.array([[32, 64, 96, 128, 160, 192, 224, 256, 288, 291]], dtype=mx.int32)
+        tags, cuts = qsa_kernel._prefill_wide_groups(remapped, counts, prefix, 17, 320)
+        self.assertEqual(tags.dtype, mx.uint64)
+        self.assertEqual(tags.shape, (3, 12))
+        self.assertEqual(cuts.shape, (3, 16))
+        self.assertEqual(cuts[:2, -1].tolist(), [0, 1])
+
+        for group, actual_cuts in enumerate(cuts.tolist()):
+            visible = {}
+            for slot, row in enumerate(pairs[group * 4:group * 4 + 4]):
+                for tag in row:
+                    block, limits = tag >> 6, tag & 63
+                    visible[block] = visible.get(block, 0) | (limits << (6 * slot))
+            buckets = [[] for _ in range(15)]
+            for block, limits in sorted(visible.items()):
+                mask = sum(1 << p for p in range(4) if (limits >> (6 * p)) & 63)
+                buckets[mask - 1].append((block << 24) | limits)
+            start = 0
+            for bucket, stop in zip(buckets, actual_cuts[:15]):
+                self.assertEqual(stop - start, len(bucket))
+                self.assertEqual(tags[group, start:stop].tolist(), bucket)
+                start = stop
+
+    def test_wide_nvfp4_prefill_matches_dense_on_shared_and_disjoint_groups(self):
+        if not qsa_kernel._nax_available():
+            self.skipTest("Requires NAX")
+        length, kv_length, topk = 17, 883, 32
+        left = mx.array([5], dtype=mx.int32)
+        ends = mx.array([[5, *range(865, 880), kv_length]], dtype=mx.int32)
+        q = mx.random.normal((1, length, 16, 256), key=mx.random.key(21))
+        q = q.astype(mx.bfloat16).transpose(0, 2, 1, 3)
+        k, v = (
+            mx.quantize(
+                mx.random.normal((1, 2, kv_length, 256), key=mx.random.key(seed)).astype(mx.bfloat16),
+                group_size=16, bits=4, mode="nvfp4",
+            )
+            for seed in (28, 42)
+        )
+        dense = tuple(
+            mx.dequantize(*x, group_size=16, bits=4, mode="nvfp4", dtype=q.dtype)
+            for x in (k, v)
+        )
+        for disjoint in (False, True):
+            with (
+                self.subTest(disjoint=disjoint),
+                patch.object(qsa_kernel, "_metal_kernel", wraps=qsa_kernel._metal_kernel) as kernels,
+            ):
+                offsets = mx.arange(length, dtype=mx.int32) // 2 % 4
+                offsets = offsets * (40 if disjoint else 0)
+                blocks = (offsets[:, None] + mx.arange(topk, dtype=mx.int32))[None]
+                actual = qsa_sparse_attention(
+                    q, k, v, blocks, ends, scale=256**-0.5, block_size=4,
+                    left_padding=left,
+                )
+                self.assertIn("prefill_nax_wide", [call.args[0] for call in kernels.call_args_list])
+                expected = self._reference(
+                    q[:, :, 1:], dense, blocks[:, 1:], ends[:, 1:], left, unpruned=False
+                )
+                self.assertTrue(mx.all(actual[:, :, 0] == 0).item())
+                self._assert_bfloat16_parity(actual[:, :, 1:], expected)
+
+    def test_wide_nvfp4_prefill_masks_poison_in_a_causal_tail(self):
+        if not qsa_kernel._nax_available():
+            self.skipTest("Requires NAX")
+        length, kv_length, topk = 17, 272, 32
+        left = mx.array([5], dtype=mx.int32)
+        # Relative to left padding, position 253 starts an open block.
+        # Rows 0 and 1 attend to part of it. Later rows omit the block.
+        ends = mx.array([[254, 255, *range(257, 272)]], dtype=mx.int32)
+        blocks = mx.broadcast_to(mx.arange(topk, dtype=mx.int32), (1, length, topk))
+        queries = mx.ones((1, 8, length, 256), dtype=mx.bfloat16)
+        plain = mx.ones((1, 1, kv_length, 256), dtype=mx.bfloat16)
+        keys = mx.quantize(plain, group_size=16, bits=4, mode="nvfp4")
+        codes, scales = keys
+        poison = (mx.arange(kv_length)[None, None, :, None] == 253) & (mx.arange(16) == 11)
+        values = codes, mx.where(poison, mx.array(0x7f, dtype=mx.uint8), scales)
+        kwargs = dict(scale=256**-0.5, block_size=4, left_padding=left)
+        actual = qsa_sparse_attention(queries, keys, values, blocks, ends, **kwargs)
+        clean = qsa_sparse_attention(queries, keys, keys, blocks, ends, **kwargs)
+        poisoned_feature = (mx.arange(256) // 16) == 11
+        poisoned_row = mx.arange(length) < 2
+        expected_nan = mx.broadcast_to(poisoned_row[:, None] & poisoned_feature, actual.shape)
+        self.assertTrue(mx.array_equal(mx.isnan(actual), expected_nan).item())
+        self.assertTrue(mx.array_equal(mx.where(expected_nan, clean, actual), clean).item())
+
+    def test_grouped_nvfp4_prefill_masks_empty_exclusive_and_ragged_rows(self):
+        if not qsa_kernel._nax_available():
+            self.skipTest("Requires NAX")
+        length, kv_length = 9, 80
+        left = mx.array([3], dtype=mx.int32)
+        ends = mx.array([[2, 7, 54, 55, 64, 65, 66, 67, 70]], dtype=mx.int32)
+        blocks = mx.array([[
+            [-1, -1, -1, -1], [-1, -1, -1, -1], [4, 5, 6, 7], [4, 5, 7, 8],
+            [0, 4, 5, 6], [0, 5, 7, 8], [1, 2, 4, 9], [1, 2, 4, 10], [5, 6, 8, 10],
+        ]], dtype=mx.int32)
+        k, v = (
+            mx.quantize(
+                mx.random.normal((1, 2, kv_length, 256), key=mx.random.key(seed)).astype(mx.bfloat16),
+                group_size=16, bits=4, mode="nvfp4",
+            )
+            for seed in (19, 23)
+        )
+
+        # Interleave an unused lane so both planes are feature-strided.
+        def pitch(side):
+            return tuple(
+                mx.stack((x, mx.zeros_like(x)), axis=-1)
+                .reshape(*x.shape[:-1], x.shape[-1] * 2)[..., ::2]
+                for x in side
+            )
+
+        pitched_k, pitched_v = pitch(k), pitch(v)
+        for dtype in (mx.bfloat16, mx.float16):
+            q = mx.random.normal((1, length, 16, 512), key=mx.random.key(17))
+            q = q.astype(dtype)[..., ::2].transpose(0, 2, 1, 3)
+            dense = tuple(mx.dequantize(*x, group_size=16, bits=4, mode="nvfp4", dtype=dtype)
+                          for x in (k, v))
+            expected = self._reference(q[:, :, 1:], dense, blocks[:, 1:], ends[:, 1:], left, unpruned=False)
+            # Lower the threshold so the same regression runs through the
+            # compact, device-selected overflow, and direct packed routes.
+            for budget in (64 << 20, 8192, 0):
+                with (
+                    self.subTest(dtype=dtype, scratch_bytes=budget),
+                    patch.object(qsa_kernel, "_NVFP4_PREFILL_MIN_QUERIES", 5),
+                    patch.object(qsa_kernel, "_NVFP4_PREFILL_SCRATCH_BYTES", budget),
+                ):
+                    actual = qsa_sparse_attention(
+                        q, pitched_k, pitched_v, blocks, ends, scale=256**-0.5, block_size=4, left_padding=left
+                    )
+                    self.assertTrue(mx.all(actual[:, :, 0] == 0).item())
+                    if dtype == mx.bfloat16:
+                        self._assert_bfloat16_parity(actual[:, :, 1:], expected)
+                    else:
+                        self.assertTrue(mx.allclose(actual[:, :, 1:], expected, atol=0.002, rtol=0.003).item())
+
     def test_gqa_prefill_with_shared_and_shifted_blocks(self):
         for packed in (False, True):
             q, k, v, _, ends, left, plain = self._inputs(65, 4211, packed, [0, 7])
@@ -531,6 +831,72 @@ class QSAMetalAttentionTests(unittest.TestCase):
                 )
                 self.assertTrue(mx.array_equal(actual[:, :, i:i + 1], single).item())
 
+    def test_dynamic_decode_splits_for_short_and_medium_rows(self):
+        self.assertEqual(_decode_splits(3, 1, 16)[0], 1)
+        self.assertLess(_decode_splits(32, 1, 16)[0], 32)
+        self.assertLess(_decode_splits(32, 8, 16)[0], _decode_splits(32, 1, 16)[0])
+        self.assertEqual(_decode_splits(513, 1, 16)[0], 32)
+        for kv_length in (13, 127):
+            for packed in (False, True):
+                q, k, v, blocks, ends, left, plain = self._inputs(4, kv_length, packed, [0, 5])
+                kwargs = dict(scale=256**-0.5, block_size=4, left_padding=left)
+                actual = qsa_sparse_attention(q, k, v, blocks, ends, **kwargs)
+                reference = self._reference(q, plain, blocks, ends, left, unpruned=False)
+                self._assert_bfloat16_parity(actual, reference)
+                for i in range(4):
+                    stop = int(mx.max(ends[:, i]).item())
+                    single = qsa_sparse_attention(
+                        q[:, :, i:i + 1], slice_kv_sequence(k, stop), slice_kv_sequence(v, stop),
+                        blocks[:, i:i + 1], ends[:, i:i + 1], **kwargs,
+                    )
+                    self.assertTrue(mx.array_equal(actual[:, :, i:i + 1], single).item())
+
+    def test_nax_masks_nonfinite_value_columns_before_pv(self):
+        if not qsa_kernel._nax_available():
+            self.skipTest("Requires NAX")
+        ends = mx.array([[7, 8, 9, 10, 11]])
+        ids = mx.array([[[0, 1]] * 5])
+        q = mx.ones((1, 8, 5, 256), dtype=mx.bfloat16)
+        plain = mx.ones((1, 1, 16, 256), dtype=mx.bfloat16)
+        positions = mx.arange(16)[None, None, :, None]
+        stale = (positions == 7) | (positions == 11)
+        for packed in (False, True):
+            if packed:
+                codes, scales = mx.quantize(plain, group_size=16, bits=4, mode="nvfp4")
+                k = clean = (codes, scales)
+                poisoned = (codes, mx.where(stale, mx.array(0x7f, dtype=mx.uint8), scales))
+            else:
+                k = clean = plain
+                poisoned = mx.where(stale, mx.nan, plain)
+            kwargs = dict(scale=256**-0.5, block_size=4)
+            actual = qsa_sparse_attention(q, k, poisoned, ids, ends, **kwargs)
+            expected = qsa_sparse_attention(q, k, clean, ids, ends, **kwargs)
+            self.assertTrue(mx.array_equal(actual[:, :, :1], expected[:, :, :1]).item())
+            self.assertTrue(mx.any(mx.isnan(actual[:, :, 1:2])).item())
+
+    def test_nax_masks_poisoned_features_in_second_tile(self):
+        if not qsa_kernel._nax_available():
+            self.skipTest("Requires NAX")
+        ends = mx.array([[33, 34, 35, 36, 37]], dtype=mx.int32)
+        offsets = mx.array([0, 0, 0, 1, 1], dtype=mx.int32)
+        ids = (offsets[:, None] + mx.arange(8, dtype=mx.int32))[None]
+        q = mx.ones((1, 8, 5, 256), dtype=mx.bfloat16)
+        plain = mx.ones((1, 1, 64, 256), dtype=mx.bfloat16)
+        keys = mx.quantize(plain, group_size=16, bits=4, mode="nvfp4")
+        codes, scales = keys
+        positions = mx.arange(64)[None, None, :, None]
+        features = mx.arange(16)[None, None, None, :]
+        affected = ((positions == 33) & (features == 5)) | (positions == 37)
+        values = codes, mx.where(affected, mx.array(0x7f, dtype=mx.uint8), scales)
+        kwargs = dict(scale=256**-0.5, block_size=4)
+        actual = qsa_sparse_attention(q, keys, values, ids, ends, **kwargs)
+        expected = qsa_sparse_attention(q, keys, keys, ids, ends, **kwargs)
+        feature_group = (mx.arange(256) >= 80) & (mx.arange(256) < 96)
+        unmasked = (mx.arange(5)[:, None] > 0) & feature_group[None, :]
+        visible_poison = mx.broadcast_to(unmasked, actual.shape)
+        self.assertTrue(mx.array_equal(mx.isnan(actual), visible_poison).item())
+        self.assertTrue(mx.array_equal(mx.where(unmasked, expected, actual), expected).item())
+
     def test_fp8_index_scores_match_unpacked_float_reference(self):
         pooled = mx.random.normal((2, 1, 1095, 128)).astype(mx.bfloat16)
         for length in (2, 4, 7, 64):
@@ -546,3 +912,250 @@ class QSAMetalAttentionTests(unittest.TestCase):
                     self.assertTrue(
                         mx.allclose(score_index_blocks(queries, keys), ref, atol=2e-6, rtol=5e-6).item()
                     )
+
+
+_DIRECT_SCALE = 256**-0.5
+_DIRECT_NVFP4 = dict(group_size=16, bits=4, mode="nvfp4")
+
+
+class QSADirectDispatchTests(unittest.TestCase):
+    def test_direct_plan_and_attention_keep_the_same_templates_across_query_lengths(self):
+        calls = []
+
+        def capture(name, inputs, outputs, source, header=""):
+            def launch(**kwargs):
+                calls.append((name, source, kwargs))
+                return [
+                    mx.zeros(shape, dtype=dtype)
+                    for shape, dtype in zip(kwargs["output_shapes"], kwargs["output_dtypes"])
+                ]
+            return launch
+
+        batch, key_length, topk = 2, 69632, 512
+        codes = mx.zeros((batch, 2, key_length, 32), dtype=mx.uint32)
+        scales = mx.zeros((batch, 2, key_length, 16), dtype=mx.uint8)
+        templates = {}
+        with (
+            patch.object(qsa_kernel, "_metal_available", return_value=True),
+            patch.object(qsa_kernel, "_nax_available", return_value=True),
+            patch.object(qsa_kernel, "_metal_kernel", side_effect=capture),
+        ):
+            for length in (16, 17, 256, 512, 966, 967, 2048, 4096):
+                with self.subTest(length=length):
+                    calls.clear()
+                    q = mx.zeros((batch, 16, length, 256), dtype=mx.bfloat16)
+                    blocks = mx.zeros((batch, length, topk), dtype=mx.int32)
+                    ends = mx.full((batch, length), key_length, dtype=mx.int32)
+                    actual = qsa_kernel.qsa_sparse_attention(
+                        q, (codes, scales), (codes, scales), blocks, ends,
+                        scale=_DIRECT_SCALE, block_size=4,
+                    )
+                    self.assertEqual(actual.shape, q.shape)
+                    expected_names = [
+                        "nvfp4_mark_blocks",
+                        "nvfp4_reduce_marks",
+                        "nvfp4_wide_plan",
+                        "nvfp4_unpack_unique_padded",
+                        "prefill_nax_wide",
+                        "prefill_pair_blocks",
+                        "prefill_nax_wide_overflow",
+                    ]
+                    self.assertEqual([c[0] for c in calls], expected_names)
+                    for name, source, launch in calls:
+                        template = launch.get("template", ())
+                        self.assertEqual(template, templates.setdefault(name, template))
+                        self.assertNotIn("Q_LEN", dict(template))
+                        if name in ("nvfp4_mark_blocks", "nvfp4_wide_plan", "prefill_pair_blocks"):
+                            self.assertIn("query_ends_shape[1]", source)
+                        elif name in ("prefill_nax_wide", "prefill_nax_wide_overflow"):
+                            self.assertIn("queries_shape[2]", source)
+                    by_name = {name: launch for name, _, launch in calls}
+                    unpack = by_name["nvfp4_unpack_unique_padded"]
+                    for array, original in zip(unpack["inputs"][:4], (codes, codes, scales, scales)):
+                        self.assertIs(array, original)
+                    attention = by_name["prefill_nax_wide"]
+                    self.assertEqual(attention["threadgroup"], (256, 1, 1))
+                    self.assertEqual(attention["grid"], (256, batch * ((length + 7) // 8), 2))
+                    overflow = by_name["prefill_nax_wide_overflow"]
+                    for array, original in zip(overflow["inputs"][1:5], (codes, codes, scales, scales)):
+                        self.assertIs(array, original)
+                    self.assertEqual(overflow["threadgroup"], (256, 1, 1))
+                    self.assertEqual(overflow["grid"][1], batch * 2 * ((length + 1) // 2))
+
+    def test_direct_padded_dispatch_at_22528(self):
+        calls = []
+
+        def capture(name, inputs, outputs, source, header=""):
+            def launch(**kwargs):
+                calls.append((name, source, kwargs))
+                return [
+                    mx.zeros(shape, dtype=dtype)
+                    for shape, dtype in zip(kwargs["output_shapes"], kwargs["output_dtypes"])
+                ]
+            return launch
+
+        batch, key_length, topk = 2, 22528, 512
+        codes = mx.zeros((batch, 2, key_length, 32), dtype=mx.uint32)
+        scales = mx.zeros((batch, 2, key_length, 16), dtype=mx.uint8)
+        with (
+            patch.object(qsa_kernel, "_metal_available", return_value=True),
+            patch.object(qsa_kernel, "_nax_available", return_value=True),
+            patch.object(qsa_kernel, "_metal_kernel", side_effect=capture),
+        ):
+            for length in (16, 2048, 4096):
+                with self.subTest(length=length):
+                    calls.clear()
+                    q = mx.zeros((batch, 16, length, 256), dtype=mx.bfloat16)
+                    blocks = mx.zeros((batch, length, topk), dtype=mx.int32)
+                    ends = mx.full((batch, length), key_length, dtype=mx.int32)
+                    actual = qsa_kernel.qsa_sparse_attention(
+                        q, (codes, scales), (codes, scales), blocks, ends,
+                        scale=_DIRECT_SCALE, block_size=4,
+                    )
+                    self.assertEqual(actual.shape, q.shape)
+                    self.assertEqual(
+                        [c[0] for c in calls],
+                        ["nvfp4_wide_plan", "nvfp4_unpack_padded", "prefill_nax_wide"],
+                    )
+                    by_name = {name: launch for name, _, launch in calls}
+                    unpack = by_name["nvfp4_unpack_padded"]
+                    self.assertFalse(dict(unpack["template"])["COMPACT"])
+                    for array, original in zip(unpack["inputs"][:4], (codes, codes, scales, scales)):
+                        self.assertIs(array, original)
+                    attention = by_name["prefill_nax_wide"]
+                    attention_template = dict(attention["template"])
+                    self.assertFalse(attention_template["COMPACT"])
+                    self.assertFalse(attention_template["CHECK_OVERFLOW"])
+                    self.assertEqual(attention["threadgroup"], (256, 1, 1))
+                    self.assertEqual(attention["grid"], (256, batch * ((length + 7) // 8), 2))
+
+
+@unittest.skipUnless(mx.metal.is_available(), "Metal device required")
+class QSADirectMetalTests(unittest.TestCase):
+    def setUp(self):
+        if not qsa_kernel._nax_available():
+            self.skipTest("Requires NAX")
+
+    def test_direct_planner_preserves_masks_and_clips_physical_tail(self):
+        length, key_length, topk = 17, 752, 32
+        ids, ends = [], []
+        for b, left in enumerate((0, 5)):
+            ids.append([])
+            ends.append([])
+            for q in range(length):
+                if q < 8:
+                    start = b * 4
+                else:
+                    start = 8 + 40 * (((q - 8) // 4) % 2)
+                row = [-1] + list(range(start, start + topk - 3)) + [186, 187]
+                ids[b].append(row)
+                ends[b].append((left, 80, 673, 702, 711, 712, 751, 756)[q % 8])
+
+        tags, cuts = qsa_kernel._prefill_direct_groups(
+            mx.array(ids), mx.array(ends), mx.array([0, 5]), key_length
+        )
+        for index, actual_cuts in enumerate(cuts.tolist()):
+            batch, chunk = divmod(index, 3)
+            left = (0, 5)[batch]
+            membership = {}
+            for slot, q in enumerate(range(chunk * 8, min(length, chunk * 8 + 8))):
+                end = ends[batch][q]
+                complete, tail = divmod(max(0, end - left), 4)
+                blocks = list(range(complete)) if complete <= topk else ids[batch][q]
+                if tail:
+                    blocks = [*blocks, complete]
+                for block in blocks:
+                    if block < 0 or block > complete or (block == complete and not tail):
+                        continue
+                    count = min(4, min(end, key_length) - (left + block * 4))
+                    if count > 0:
+                        membership[block] = membership.get(block, 0) | (count << (3 * slot))
+            buckets = [[] for _ in range(16)]
+            for block, mask in sorted(membership.items()):
+                bucket = sum(1 << pair for pair in range(4) if mask & (63 << (6 * pair)))
+                buckets[bucket].append((block << 24) | mask)
+            begin = 0
+            self.assertEqual(len(actual_cuts), 15)
+            for expected, end in zip(buckets[1:], actual_cuts):
+                self.assertEqual(tags[index, begin:end].tolist(), expected)
+                begin = end
+
+    def test_packed_prefill_matches_fp32_reference_with_strides_and_ragged_windows(self):
+        cases = [
+            (1, 1, 4, mx.bfloat16),
+            (17, 2, 4, mx.float16),
+            (17, 2, 64, mx.bfloat16),
+            (2048, 1, 4, mx.bfloat16),
+            (4096, 1, 4, mx.bfloat16),
+        ]
+        for length, batch, block, dtype in cases:
+            with self.subTest(length=length, batch=batch, block=block, dtype=dtype):
+                key_length = 4352 if length >= 2048 else 704
+                topk = 512 if length >= 2048 else (32 if block == 4 else 4)
+                left = mx.array([0, 7][:batch], dtype=mx.int32)
+                positions = mx.arange(key_length - length + 1, key_length + 1)
+                ends = mx.broadcast_to(positions[None], (batch, length))
+                if batch == 2:
+                    ends = mx.where((mx.arange(batch)[:, None] == 1) & (mx.arange(length) == 0),
+                                    left[:, None], ends - mx.arange(batch)[:, None])
+                complete = mx.maximum(0, ends - left[:, None]) // block
+                ids = mx.maximum(0, complete[..., None] - topk) + mx.arange(topk)
+                # Retain a sink and a hole in a sliding sparse selection.
+                ids = mx.where(mx.arange(topk) == 0, -1, ids)
+                ids = mx.where(mx.arange(topk) == 1, 0, ids)
+                queries = mx.random.normal((batch, length, 16, 256), key=mx.random.key(38))
+                queries = queries.astype(dtype).transpose(0, 2, 1, 3)
+                packed = [
+                    mx.quantize(
+                        mx.random.normal((batch, 2, key_length, 256), key=mx.random.key(seed)).astype(dtype),
+                        **_DIRECT_NVFP4,
+                    )
+                    for seed in (40, 42)
+                ]
+                plain = [mx.dequantize(*side, **_DIRECT_NVFP4, dtype=dtype).astype(mx.float32) for side in packed]
+                if batch == 2:
+                    packed = [tuple(
+                        mx.stack((x, mx.zeros_like(x)), axis=-1)
+                        .reshape(*x.shape[:-1], x.shape[-1] * 2)[..., ::2]
+                        for x in side
+                    ) for side in packed]
+                actual = qsa_kernel.qsa_sparse_attention(
+                    queries, *packed, ids, ends, scale=_DIRECT_SCALE, block_size=block, left_padding=left
+                )
+                mx.eval(actual, *plain)
+                builder = SimpleNamespace(compress_ratio=block, block_topk=topk)
+                for start in range(0, length, 128):
+                    rows = slice(start, start + 128)
+                    mask = Qwen4ExpQSAIndexer.build_mask(builder, SimpleNamespace(
+                        selected_blocks=ids[:, rows], query_ends=ends[:, rows],
+                        complete_counts=complete[:, rows], left_padding=left, key_len=key_length,
+                    ))
+                    expected = mx.fast.scaled_dot_product_attention(
+                        queries[:, :, rows].astype(mx.float32), *plain, scale=_DIRECT_SCALE, mask=mask,
+                    )
+                    expected = mx.where(ends[:, None, rows, None] > left[:, None, None, None], expected, 0)
+                    self.assertTrue(mx.allclose(
+                        actual[:, :, rows].astype(mx.float32), expected.astype(dtype).astype(mx.float32),
+                        atol=0.002, rtol=0.01,
+                    ).item())
+
+    def test_signed_nan_scales_only_poison_visible_output_groups(self):
+        length, key_length, topk = 17, 272, 32
+        ends = mx.array([[254, 255, *range(257, 272)]], dtype=mx.int32)
+        blocks = mx.broadcast_to(mx.arange(topk, dtype=mx.int32), (1, length, topk))
+        queries = mx.ones((1, 8, length, 256), dtype=mx.bfloat16)
+        keys = mx.quantize(mx.ones((1, 1, key_length, 256), dtype=mx.bfloat16), **_DIRECT_NVFP4)
+        codes, scales = keys
+        pos = mx.arange(key_length)[:, None]
+        group = mx.arange(16)
+        positive = (pos == 253) & (group == 3)
+        negative = (pos == 254) & (group == 11)
+        scales = mx.where(positive, mx.array(127, dtype=mx.uint8), scales)
+        scales = mx.where(negative, mx.array(255, dtype=mx.uint8), scales)
+        kwargs = dict(scale=_DIRECT_SCALE, block_size=4, left_padding=mx.array([5]))
+        result = qsa_kernel.qsa_sparse_attention(queries, keys, (codes, scales), blocks, ends, **kwargs)
+        clean = qsa_kernel.qsa_sparse_attention(queries, keys, keys, blocks, ends, **kwargs)
+        row, feature = mx.arange(length)[:, None], mx.arange(256) // 16
+        poison = ((row < 2) & (feature == 3)) | ((row == 1) & (feature == 11))
+        self.assertTrue(mx.array_equal(mx.isnan(result), mx.broadcast_to(poison, result.shape)).item())
+        self.assertTrue(mx.array_equal(mx.where(poison, clean, result), clean).item())

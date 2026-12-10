@@ -351,64 +351,72 @@ def run_speculative_rounds(
     draft_block_size: Optional[int] = None,
     sampler_is_greedy: bool = False,
     thinking_budget_criteria: Optional[Any] = None,
+    stop_check=None,
 ) -> Generator[Tuple[Any, mx.array], None, None]:
     B = input_ids.shape[0]
     _validate_speculative_sampling(draft_model, sampler_is_greedy)
 
     if draft_kind == "mtp":
-        shared_kv_states = last_outputs.shared_kv_states
-        hidden = last_outputs.hidden_states[-1]
-        if B == 1:
-            _buffer_mtp_target_cache(prompt_cache, draft_model, draft_block_size)
-            mx.eval(first_token)
-            bonus = first_token.item()
-            yield bonus, logprobs
-            yield from _mtp_rounds(
-                model,
-                draft_model,
-                prompt_cache,
-                hidden,
-                shared_kv_states,
-                prompt_tokens=input_ids,
-                thinking_budget_criteria=thinking_budget_criteria,
-                first_bonus=bonus,
-                max_tokens=max_tokens,
-                sampler=sampler,
-                draft_block_size=draft_block_size,
-                token_dtype=input_ids.dtype,
-                greedy_sampling=sampler_is_greedy,
-            )
-        else:
-            mx.eval(first_token)
-            first_bonus = (
-                first_token if first_token.ndim == 1 else first_token.reshape(-1)
-            )
-            yield first_bonus.tolist(), logprobs
-            eos = getattr(model.config, "eos_token_id", None)
-            if isinstance(eos, int):
-                eos_set = {eos}
-            elif eos is None:
-                eos_set = None
+        try:
+            shared_kv_states = last_outputs.shared_kv_states
+            hidden = last_outputs.hidden_states[-1]
+            if B == 1:
+                _buffer_mtp_target_cache(prompt_cache, draft_model, draft_block_size)
+                mx.eval(first_token)
+                bonus = first_token.item()
+                yield bonus, logprobs
+                yield from _mtp_rounds(
+                    model,
+                    draft_model,
+                    prompt_cache,
+                    hidden,
+                    shared_kv_states,
+                    prompt_tokens=input_ids,
+                    thinking_budget_criteria=thinking_budget_criteria,
+                    first_bonus=bonus,
+                    max_tokens=max_tokens,
+                    sampler=sampler,
+                    draft_block_size=draft_block_size,
+                    token_dtype=input_ids.dtype,
+                    greedy_sampling=sampler_is_greedy,
+                    stop_check=stop_check,
+                )
             else:
-                eos_set = set(int(x) for x in eos)
-            yield from _mtp_rounds_batch(
-                model,
-                draft_model,
-                prompt_cache,
-                hidden,
-                shared_kv_states,
-                prompt_tokens=input_ids,
-                thinking_budget_criteria=[
-                    copy(thinking_budget_criteria) for _ in range(B)
-                ],
-                first_bonus=first_bonus,
-                max_tokens=max_tokens,
-                sampler=sampler,
-                draft_block_size=draft_block_size,
-                token_dtype=input_ids.dtype,
-                eos_token_ids=eos_set,
-                greedy_sampling=sampler_is_greedy,
-            )
+                mx.eval(first_token)
+                first_bonus = (
+                    first_token if first_token.ndim == 1 else first_token.reshape(-1)
+                )
+                yield first_bonus.tolist(), logprobs
+                eos = getattr(model.config, "eos_token_id", None)
+                if isinstance(eos, int):
+                    eos_set = {eos}
+                elif eos is None:
+                    eos_set = None
+                else:
+                    eos_set = set(int(x) for x in eos)
+                yield from _mtp_rounds_batch(
+                    model,
+                    draft_model,
+                    prompt_cache,
+                    hidden,
+                    shared_kv_states,
+                    prompt_tokens=input_ids,
+                    thinking_budget_criteria=[
+                        copy(thinking_budget_criteria) for _ in range(B)
+                    ],
+                    first_bonus=first_bonus,
+                    max_tokens=max_tokens,
+                    sampler=sampler,
+                    draft_block_size=draft_block_size,
+                    token_dtype=input_ids.dtype,
+                    eos_token_ids=eos_set,
+                    greedy_sampling=sampler_is_greedy,
+                )
+        finally:
+            for name in ("release_shared_kv", "release_request_cache"):
+                release = getattr(draft_model, name, None)
+                if callable(release):
+                    release()
         return
 
     if draft_kind == "eagle3":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from bisect import bisect_right
 from functools import partial
 from types import SimpleNamespace
@@ -42,7 +43,7 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from . import fused_ops
 from .config import ModelConfig, TextConfig
 from .fused_ops import inject as _qwen4_inject
-from .ple_fast import prepare_ple_embeddings, resolve_ple_embeddings
+from .ple_fast import make_ple_prefetcher, prepare_ple_embeddings, resolve_ple_embeddings
 from .qsa_kernel import dispatch_qsa_attention, rank_index_blocks
 from .qsa_kv_cache import (
     BatchQSAKVCache,
@@ -200,18 +201,26 @@ class Qwen4ExpQSAIndexer(nn.Module):
 
         key_len = raw_keys.shape[1]
         left_padding = getattr(cache, "left_padding", None)
-        padding_info = _qwen3_5_left_padding_info(cache)
-        min_pad, max_pad = (
-            (0, 0) if padding_info is None else (min(padding_info[0]), padding_info[1])
+        padding_info = _qwen3_5_left_padding_info(cache, prefer_host=True)
+        max_pad = 0 if padding_info is None else padding_info[1]
+        row_ends = getattr(cache, "index_row_ends", None)
+        if row_ends is None:
+            row_ends = (key_len,) * batch
+        pads = (0,) * batch if padding_info is None else padding_info[0]
+        row_complete = tuple(
+            max(0, end - pad) // self.compress_ratio
+            for end, pad in zip(row_ends, pads)
         )
-        max_complete_blocks = max(0, key_len - min_pad) // self.compress_ratio
+        max_complete_blocks = max(row_complete)
         if not isinstance(left_padding, mx.array) or left_padding.ndim == 0:
             left_padding = mx.zeros((batch,), dtype=mx.int32)
         else:
             left_padding = left_padding[:batch].astype(mx.int32)
 
-        query_ends = past_index_len + mx.arange(seq_len, dtype=mx.int32) + 1
-        query_ends = mx.broadcast_to(query_ends[None], (batch, seq_len))
+        query_ends = (
+            mx.array(row_ends, dtype=mx.int32)[:, None]
+            + mx.arange(1 - seq_len, 1, dtype=mx.int32)[None]
+        )
         visible_counts = mx.maximum(query_ends - left_padding[:, None], 0)
         complete_counts = visible_counts // self.compress_ratio
         if max_complete_blocks <= self.block_topk:
@@ -227,8 +236,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
                 raw_keys,
                 full_position_ids,
                 left_padding,
-                max_complete_blocks,
-                max(0, key_len - max_pad) // self.compress_ratio,
+                row_complete,
                 max_pad == 0,
             )
             selected_blocks = rank_index_blocks(
@@ -249,51 +257,64 @@ class Qwen4ExpQSAIndexer(nn.Module):
         raw_keys,
         full_position_ids,
         left_padding,
-        complete,
-        common_complete,
+        row_complete,
         zero_padding,
     ):
         batch, key_len, _ = raw_keys.shape
         ratio = self.compress_ratio
-        previous = getattr(cache, "index_block_keys", None)
-        first = 0
+        counts = getattr(cache, "index_block_counts", None)
+        previous = (
+            cache.all_index_block_keys if counts is not None
+            else getattr(cache, "index_block_keys", None)
+        )
+        complete = max(row_complete)
+        firsts = (0,) * batch
         if previous is not None and cache.index_block_ratio == ratio:
-            first = min(previous.shape[2], common_complete)
-            if first == complete:
-                return previous
-            cache.trim_index_blocks_to(first)
+            if counts is not None:
+                firsts = tuple(min(old, new) for old, new in zip(counts, row_complete))
+            else:
+                firsts = (min(previous.shape[2], complete),) * batch
 
-        if zero_padding:
-            pooled = raw_keys[:, first * ratio : complete * ratio]
-            block_positions = full_position_ids[
-                ..., first * ratio : complete * ratio : ratio
-            ]
+        width = max(end - start for end, start in zip(row_complete, firsts))
+        if width == 0:
+            return previous[..., :complete, :]
+        starts = None
+        if zero_padding and min(firsts) == max(firsts):
+            first = firsts[0] * ratio
+            end = (firsts[0] + width) * ratio
+            raw_keys = raw_keys[:, first:end]
+            block_positions = full_position_ids[..., first:end:ratio]
         else:
-            starts = (
-                left_padding[:, None]
-                + mx.arange(first, complete, dtype=mx.int32)[None] * ratio
-            )
-            indices = mx.minimum(starts[..., None] + mx.arange(ratio), key_len - 1)
-            pooled = mx.take_along_axis(raw_keys, indices.reshape(batch, -1, 1), axis=1)
-            starts = mx.minimum(starts, key_len - 1)
+            starts = left_padding[:, None] + (
+                mx.array(firsts, dtype=mx.int32)[:, None] + mx.arange(width)[None]
+            ) * ratio
+            position_starts = mx.minimum(starts, key_len - 1)
             if full_position_ids.ndim == 3:
-                starts = mx.broadcast_to(
-                    starts[None], (full_position_ids.shape[0], *starts.shape)
+                position_starts = mx.broadcast_to(
+                    position_starts[None],
+                    (full_position_ids.shape[0], *position_starts.shape),
                 )
-            block_positions = mx.take_along_axis(full_position_ids, starts, axis=-1)
+            block_positions = mx.take_along_axis(
+                full_position_ids, position_starts, axis=-1
+            )
 
-        pooled = pooled.reshape(batch, complete - first, ratio, self.head_dim)
-        pooled = mx.mean(pooled.astype(mx.float32), axis=2).astype(raw_keys.dtype)
-        pooled = self._apply_rope(self.k_layernorm(pooled)[:, None], block_positions)
+        pooled = fused_ops.index_pool_and_norm(
+            self.k_layernorm, raw_keys, starts, width, ratio, training=self.training
+        )
+        if pooled is None:
+            pooled = raw_keys
+            if starts is not None:
+                indices = mx.minimum(starts[..., None] + mx.arange(ratio), key_len - 1)
+                pooled = mx.take_along_axis(raw_keys, indices.reshape(batch, -1, 1), axis=1)
+            pooled = pooled.reshape(batch, width, ratio, self.head_dim)
+            pooled = mx.mean(pooled.astype(mx.float32), axis=2).astype(raw_keys.dtype)
+            pooled = self.k_layernorm(pooled)
+        pooled = self._apply_rope(pooled[:, None], block_positions)
         if cache is None:
             return pooled
-        pooled = cache.append_index_blocks(pooled, ratio)
-        # A ragged row can have a partial block at the end of this view.
-        # Keep the active view for scoring, but reuse only blocks present in
-        # every row on the next call. The reserved backing storage is retained.
-        if common_complete < complete:
-            cache.trim_index_blocks_to(common_complete)
-        return pooled
+        if counts is not None:
+            return cache.store_index_blocks(pooled, ratio, firsts, row_complete)
+        return cache.append_index_blocks(pooled, ratio)
 
     def build_mask(self, selection: SimpleNamespace) -> mx.array:
         selected_blocks = selection.selected_blocks
@@ -787,13 +808,25 @@ class Qwen4ExpDecoderLayer(nn.Module):
         position_ids: Optional[mx.array],
         ple_embeddings=None,
     ):
+        hidden_states, _ = self._forward_hc(
+            hidden_states, input_ids, mask, cache, position_ids, ple_embeddings
+        )
+        return hidden_states
+
+    def _forward_hc(
+        self, hidden_states, input_ids, mask, cache, position_ids, ple_embeddings,
+        *, normed=None, next_norm=None,
+    ):
         if "ple" in self:
-            hidden_states = hidden_states + self.ple(
+            ple = self.ple(
                 hidden_states, input_ids, cache, mask, ple_embeddings
+            )
+            hidden_states, normed = fused_ops.add_and_norm(
+                hidden_states, ple, self.attn_hyper_connection.hc_norm
             )
 
         mixed, hyper_input, injection_weights = self.attn_hyper_connection(
-            hidden_states
+            hidden_states, normed=normed
         )
         if self.is_linear:
             branch = self.linear_attn(mixed, mask=mask, cache=cache)
@@ -801,31 +834,30 @@ class Qwen4ExpDecoderLayer(nn.Module):
             branch = self.self_attn(
                 mixed, mask=mask, cache=cache, position_ids=position_ids
             )
-        hidden_states = _qwen4_inject(branch, hyper_input, injection_weights)
+        hidden_states, normed = fused_ops.inject_and_norm(
+            branch, hyper_input, injection_weights, self.mlp_hyper_connection.hc_norm
+        )
 
-        mixed, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+        mixed, hyper_input, injection_weights = self.mlp_hyper_connection(
+            hidden_states, normed=normed
+        )
         branch = self.mlp(mixed)
-        return _qwen4_inject(branch, hyper_input, injection_weights)
+        return fused_ops.inject_and_norm(branch, hyper_input, injection_weights, next_norm)
 
 
-def _create_qwen4_exp_attention_mask(h: mx.array, cache):
-    """Preserve causal semantics for an equal-length QSA batch.
+def _next_hc_norm(layers, index, layer_count, final_norm):
+    if index + 1 == layer_count:
+        return final_norm
+    next_layer = layers[index + 1]
+    # PLE consumes the already-injected residual before attention normalization.
+    return None if "ple" in next_layer else next_layer.attn_hyper_connection.hc_norm
 
-    ``BatchKVCache`` normally materializes a boolean mask because it also
-    represents ragged batches. A QSA batch with no left or pending right
-    padding is ordinary causal attention, so keep that semantic marker and let
-    the QSA dispatcher choose the indexed sparse prefill kernel.
-    """
 
+def _create_qwen4_exp_attention_mask(h, cache):
+    # The QSA selection already carries each row's padding and causal end.
+    # Keep the sparse dispatcher eligible on ragged rows as well as flat rows.
     if isinstance(cache, BatchQSAKVCache):
-        padding_info = _qwen3_5_left_padding_info(cache)
-        pending_right_padding = getattr(cache.kv_cache, "_right_padding", None)
-        if (
-            padding_info is not None
-            and padding_info[1] == 0
-            and pending_right_padding is None
-        ):
-            return None if h.shape[1] == 1 else "causal"
+        return None if h.shape[1] == 1 else "causal"
     return _create_qwen3_5_attention_mask(h, cache)
 
 
@@ -857,6 +889,7 @@ class Qwen4ExpModel(nn.Module):
         position_ids: Optional[mx.array] = None,
         capture_layer_ids=None,
         hidden_sink=None,
+        prefetched_ple=None,
         **kwargs,
     ):
         del kwargs
@@ -881,9 +914,15 @@ class Qwen4ExpModel(nn.Module):
             and isinstance(getattr(fa_cache, "offset", None), mx.array)
             and fa_cache.offset.ndim > 0
         ):
-            query_left_padding = mx.minimum(
-                mx.maximum(-fa_cache.offset, 0), hidden_states.shape[1]
-            )
+            if isinstance(fa_cache, BatchQSAKVCache):
+                query_left_padding = [
+                    min(max(0, pad - end), hidden_states.shape[1])
+                    for pad, end in zip(fa_cache.left_padding_host, fa_cache.row_ends)
+                ]
+            else:
+                query_left_padding = mx.minimum(
+                    mx.maximum(-fa_cache.offset, 0), hidden_states.shape[1]
+                ).tolist()
             row_outputs = []
             row_caches = [[] for _ in cache]
             batch_offsets = []
@@ -898,7 +937,7 @@ class Qwen4ExpModel(nn.Module):
                 else:
                     batch_offsets.append(None)
 
-            for row, pad in enumerate(query_left_padding.tolist()):
+            for row, pad in enumerate(query_left_padding):
                 pad = min(max(int(pad), 0), hidden_states.shape[1])
                 current_cache = []
                 for cache_entry in cache:
@@ -941,6 +980,9 @@ class Qwen4ExpModel(nn.Module):
                     mask=row_mask,
                     cache=current_cache,
                     position_ids=row_position_ids,
+                    prefetched_ple=(
+                        prefetched_ple[row] if isinstance(prefetched_ple, tuple) else None
+                    ),
                 )
                 if pad > 0:
                     row_output = _pad_row_time(row_output, pad, hidden_states.shape[1])
@@ -951,11 +993,19 @@ class Qwen4ExpModel(nn.Module):
             for index, entries in enumerate(row_caches):
                 if cache[index] is None:
                     continue
-                if hasattr(cache[index].__class__, "merge"):
+                previous = cache[index]
+                if not hasattr(previous.__class__, "merge"):
+                    continue
+                merged = previous.__class__.merge(entries)
+                if isinstance(previous, BatchQSAKVCache):
+                    merged.set_prefill_offsets(
+                        end - pad + hidden_states.shape[1]
+                        for end, pad in zip(previous.row_ends, previous.left_padding_host)
+                    )
+                    cache[index] = merged
+                else:
                     cache[index] = _restore_batch_padding_metadata(
-                        cache[index].__class__.merge(entries),
-                        batch_offsets[index],
-                        hidden_states.shape[1],
+                        merged, batch_offsets[index], hidden_states.shape[1],
                     )
             return mx.concatenate(row_outputs, axis=0)
 
@@ -965,20 +1015,46 @@ class Qwen4ExpModel(nn.Module):
         if mask is not None and isinstance(mask, mx.array) and mask.ndim == 2:
             ssm_mask = mask
 
-        prepared_ple = prepare_ple_embeddings(self.layers, inputs, cache)
+        prepared_ple = prepare_ple_embeddings(
+            self.layers, inputs, cache,
+            prefetched=prefetched_ple if isinstance(prefetched_ple, dict) else None,
+        )
+        stride = 0
+        if (
+            inputs.shape[1] > 16
+            and not self.training
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            stride = max(0, int(os.environ.get("QWEN4_PREFILL_ASYNC_EVAL_STRIDE", "6")))
         capture = set(capture_layer_ids or [])
+        normed = None
+        prev_async = None
+        layer_count = min(len(self.layers), len(cache))
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
-            hidden_states = layer(
+            next_norm = _next_hc_norm(
+                self.layers, index, layer_count, self.hyper_connection_mixer.hc_norm
+            )
+            hidden_states, normed = layer._forward_hc(
                 hidden_states,
                 inputs,
                 mask=layer_mask,
                 cache=layer_cache,
                 position_ids=position_ids,
                 ple_embeddings=prepared_ple.get(index),
+                normed=normed,
+                next_norm=next_norm,
             )
             if hidden_sink is not None and index in capture:
-                hidden_sink.append(self.hyper_connection_mixer(hidden_states))
+                hidden_sink.append(self.hyper_connection_mixer(
+                    hidden_states, normed=normed if index + 1 == layer_count else None
+                ))
+            if stride and (index + 1) % stride == 0 and index + 1 < len(self.layers):
+                mx.async_eval(hidden_states, normed)
+                if prev_async is not None:
+                    mx.eval(*prev_async)
+                prev_async = (hidden_states, normed)
 
         if hidden_sink is not None and capture_layer_ids == []:
             # Native Qwen4 MTP consumes the complete hyper-connection state,
@@ -986,7 +1062,7 @@ class Qwen4ExpModel(nn.Module):
             # is reserved for that final pre-mixer capture; ordinary layer
             # captures above retain their public, mixed hidden-state contract.
             hidden_sink.append(hidden_states)
-        return self.hyper_connection_mixer(hidden_states)
+        return self.hyper_connection_mixer(hidden_states, normed=normed)
 
 
 class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
@@ -1011,8 +1087,10 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
             return super()._feed_forward(module, x)
         return fused_ops.sparse_moe_forward(module, x, self._linears, self._switch_glu)
 
-    def _hyper_connection(self, module, hidden_states):
-        return fused_ops.hyper_connection(module, hidden_states, self._linears)
+    def _hyper_connection(self, module, hidden_states, *, normed=None):
+        return fused_ops.hyper_connection(
+            module, hidden_states, self._linears, normed=normed, verify=True
+        )
 
     @staticmethod
     def _inject(branch, hyper_input, injection_weights):
@@ -1073,8 +1151,17 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         position_ids,
         ple_embeddings=None,
     ):
+        hidden, _ = self._layer_hc(
+            layer, hidden, input_ids, mask, cache, position_ids, ple_embeddings
+        )
+        return hidden
+
+    def _layer_hc(
+        self, layer, hidden, input_ids, mask, cache, position_ids, ple_embeddings,
+        *, normed=None, next_norm=None,
+    ):
         if "ple" in layer:
-            hidden = hidden + self._ple(
+            ple = self._ple(
                 layer.ple,
                 hidden,
                 input_ids,
@@ -1082,9 +1169,12 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                 mask,
                 ple_embeddings,
             )
+            hidden, normed = fused_ops.add_and_norm(
+                hidden, ple, layer.attn_hyper_connection.hc_norm
+            )
 
         mixed, hyper_input, injection = self._hyper_connection(
-            layer.attn_hyper_connection, hidden
+            layer.attn_hyper_connection, hidden, normed=normed
         )
         if layer.is_linear:
             branch = self._gated_delta(layer.linear_attn, mixed, mask, cache)
@@ -1096,13 +1186,15 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                 position_ids,
                 mask,
             )
-        hidden = self._inject(branch, hyper_input, injection)
+        hidden, normed = fused_ops.inject_and_norm(
+            branch, hyper_input, injection, layer.mlp_hyper_connection.hc_norm
+        )
 
         mixed, hyper_input, injection = self._hyper_connection(
-            layer.mlp_hyper_connection, hidden
+            layer.mlp_hyper_connection, hidden, normed=normed
         )
         branch = self._feed_forward(layer.mlp, mixed)
-        return self._inject(branch, hyper_input, injection)
+        return fused_ops.inject_and_norm(branch, hyper_input, injection, next_norm)
 
     def _model(
         self,
@@ -1112,6 +1204,12 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         inputs_embeds,
         position_ids,
     ):
+        hidden, _ = self._model_hc(model, inputs, cache, inputs_embeds, position_ids)
+        return hidden
+
+    def _model_hc(
+        self, model, inputs, cache, inputs_embeds, position_ids, *, final_norm=None,
+    ):
         hidden = model.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         hidden = mx.tile(hidden, (1, 1, model.args.hc_count))
         if cache is None:
@@ -1120,9 +1218,12 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         ssm_mask = _create_qwen3_5_ssm_mask(hidden, cache[model.ssm_idx])
         prepared_ple = prepare_ple_embeddings(model.layers, inputs, cache)
         stride = fused_ops.async_eval_stride()
+        normed = None
+        layer_count = min(len(model.layers), len(cache))
         for index, (layer, layer_cache) in enumerate(zip(model.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
-            hidden = self._layer(
+            next_norm = _next_hc_norm(model.layers, index, layer_count, final_norm)
+            hidden, normed = self._layer_hc(
                 layer,
                 hidden,
                 inputs,
@@ -1130,10 +1231,12 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                 layer_cache,
                 position_ids,
                 prepared_ple.get(index),
+                normed=normed,
+                next_norm=next_norm,
             )
             if stride and (index + 1) % stride == 0:
-                mx.async_eval(hidden)
-        return hidden
+                mx.async_eval(hidden, normed)
+        return hidden, normed
 
     def __call__(
         self,
@@ -1145,15 +1248,16 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         position_ids=None,
         skip_logits=False,
     ):
-        hidden = self._model(
+        hidden, normed = self._model_hc(
             language_model.model,
             inputs,
             cache,
             inputs_embeds,
             position_ids,
+            final_norm=language_model.model.hyper_connection_mixer.hc_norm,
         )
         logits_hidden = self._hyper_connection(
-            language_model.model.hyper_connection_mixer, hidden
+            language_model.model.hyper_connection_mixer, hidden, normed=normed
         )
         if skip_logits:
             logits = None
@@ -1177,6 +1281,7 @@ _QWEN4_EXACT_SPECULATIVE_VERIFIER = _QWEN4_BATCH_INVARIANT_FORWARD
 
 class LanguageModel(Qwen3_5LanguageModel):
     model_class = Qwen4ExpModel
+    requires_uniform_batch_acceptance = False
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)
@@ -1200,6 +1305,17 @@ class LanguageModel(Qwen3_5LanguageModel):
         if return_hidden and output.hidden_states:
             output.hidden_states = [output.hidden_states[0]]
         return output
+
+    def make_ple_prefetcher(
+        self, input_ids, cache=None, *, left_padding=None, split_rows=False
+    ):
+        return make_ple_prefetcher(
+            self.model.layers,
+            input_ids,
+            cache,
+            left_padding=left_padding,
+            split_rows=split_rows,
+        )
 
     def _batch_invariant_decode(
         self,

@@ -13,23 +13,32 @@ from .vision import VisionModel
 
 def masked_scatter(
     final_embedding: mx.array,
-    image_mask_expanded: mx.array,
+    image_mask: mx.array,
     scaled_image_features: mx.array,
+    *,
+    token_count: Optional[int] = None,
 ):
-    # Reshape the tensors to 1D
-    final_embedding_shape = final_embedding.shape
-    scaled_image_features_flattened = mx.flatten(scaled_image_features)
-    final_embedding_flattened = mx.flatten(final_embedding)
-    image_mask_expanded_flattened = mx.flatten(image_mask_expanded)
-
-    # Scatter the scaled image features into the special image token positions
-    image_positions = mx.array(np.where(image_mask_expanded_flattened)[0], mx.uint32)
-    final_embedding_flattened[image_positions] = scaled_image_features_flattened
-
-    # Reshape back to the original shape
-    final_embedding = mx.reshape(final_embedding_flattened, final_embedding_shape)
-
-    return final_embedding
+    """Insert vision rows in token order across the entire batch."""
+    if image_mask.ndim == final_embedding.ndim:
+        # Older callers pass a mask broadcast over the embedding width.
+        image_mask = image_mask[..., 0]
+    width = final_embedding.shape[-1]
+    if scaled_image_features.shape[-1] != width:
+        raise ValueError("Image features and token embeddings must have the same width")
+    feature_count = scaled_image_features.size // width
+    if token_count is not None and token_count != feature_count:
+        raise ValueError(
+            f"Image features and image tokens do not match: "
+            f"tokens: {token_count}, features {feature_count}"
+        )
+    if not scaled_image_features.size:
+        return final_embedding
+    features = scaled_image_features.reshape(-1, width)
+    index = mx.cumsum(image_mask.reshape(-1).astype(mx.int32)) - 1
+    index = mx.clip(index, 0, features.shape[0] - 1).reshape(image_mask.shape)
+    return mx.where(
+        image_mask[..., None], features[index].astype(final_embedding.dtype), final_embedding
+    )
 
 
 class Model(nn.Module):
@@ -64,7 +73,12 @@ class Model(nn.Module):
                 rope_deltas=rope_deltas,
             )
 
-        # Get the input embeddings from the language model
+        # Count the prompt's host-ready tokens before submitting the vision graph.
+        host_ids = np.asarray(input_ids)
+        image_token = self.config.image_token_index
+        video_token = self.config.video_token_index
+        image_count = np.count_nonzero(host_ids == image_token)
+        video_count = np.count_nonzero(host_ids == video_token)
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         cached = kwargs.get("cached_image_features", None)
@@ -73,8 +87,9 @@ class Model(nn.Module):
                 cached,
                 inputs_embeds,
                 input_ids,
-                self.config.image_token_index,
-                self.config.video_token_index,
+                image_token,
+                video_token,
+                token_count=image_count + video_count,
             )
             deepstack_visual_embeds = None
         else:
@@ -94,19 +109,15 @@ class Model(nn.Module):
                     pixel_values_videos.astype(dtype), video_grid_thw
                 )
 
-            image_mask = input_ids == self.config.image_token_index
-            video_mask = input_ids == self.config.video_token_index
+            image_mask = input_ids == image_token
+            video_mask = input_ids == video_token
             if image_features is not None:
                 inputs_embeds = masked_scatter(
-                    inputs_embeds,
-                    mx.broadcast_to(image_mask[..., None], inputs_embeds.shape),
-                    image_features,
+                    inputs_embeds, image_mask, image_features, token_count=image_count
                 )
             if video_features is not None:
                 inputs_embeds = masked_scatter(
-                    inputs_embeds,
-                    mx.broadcast_to(video_mask[..., None], inputs_embeds.shape),
-                    video_features,
+                    inputs_embeds, video_mask, video_features, token_count=video_count
                 )
             deepstack_visual_embeds = self._merge_deepstack_features(
                 input_ids,
@@ -186,27 +197,19 @@ class Model(nn.Module):
 
     @staticmethod
     def merge_input_ids_with_image_features(
-        image_features, inputs_embeds, input_ids, image_token_index, video_token_index
+        image_features,
+        inputs_embeds,
+        input_ids,
+        image_token_index,
+        video_token_index,
+        *,
+        token_count: Optional[int] = None,
     ):
-        special_image_mask = input_ids == image_token_index
-        special_video_mask = input_ids == video_token_index
-        special_image_mask = special_image_mask | special_video_mask
-        n_image_tokens = special_image_mask.sum()
-        special_image_mask = special_image_mask[..., None]
-        special_image_mask = mx.broadcast_to(special_image_mask, inputs_embeds.shape)
-
-        n_image_features = image_features.shape[0]
-        n_image_mask_elements = special_image_mask.sum()
-        if n_image_mask_elements != image_features.size:
-            raise ValueError(
-                f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
-            )
-
-        inputs_embeds = masked_scatter(
-            inputs_embeds, special_image_mask, image_features
+        mask = (input_ids == image_token_index) | (input_ids == video_token_index)
+        merged = masked_scatter(
+            inputs_embeds, mask, image_features, token_count=token_count
         )
-
-        return inputs_embeds, special_image_mask
+        return merged, mx.broadcast_to(mask[..., None], inputs_embeds.shape)
 
     @property
     def layers(self):

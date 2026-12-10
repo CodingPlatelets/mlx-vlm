@@ -162,13 +162,20 @@ class Ernie55MTPDraftModel(EchoWeights):
         for cache in self._cache:
             cache.trim(self._round_appended)
         count = int(accepted[0])
+        self._round_appended = 0
+        tokens = draft_tokens[:, :count]
+        if not any(new_tokens):
+            if count:
+                self._forward_tokens(tokens, verify_hidden[:, :count])
+            return
+        if not all(new_tokens):
+            raise ValueError("ECHO requires a bonus token for every continuing batch row")
         bonus = mx.array([[row[-1]] for row in new_tokens], dtype=token_dtype)
-        tokens = mx.concatenate([draft_tokens[:, :count], bonus], axis=1)
+        tokens = mx.concatenate([tokens, bonus], axis=1)
         # Rebuild accepted draft KVs with verified target conditioning. Keeping
         # recursively drafted hidden states here would change later predictions.
         logits, h = self._forward_tokens(tokens, verify_hidden[:, : count + 1])
         self._seed(logits, h, sampler, greedy)
-        self._round_appended = 0
 
     def accept_verified_tokens(
         self,

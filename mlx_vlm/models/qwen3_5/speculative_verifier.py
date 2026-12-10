@@ -1,3 +1,5 @@
+import os
+from functools import lru_cache
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -21,6 +23,198 @@ from ..base import (
 )
 from ..quantized_verifier import pad_token_mask as _pad_token_mask_to_head
 from .gated_delta import gated_delta_update
+
+
+@lru_cache(maxsize=1)
+def _mxfp8_moe_kernel():
+    return mx.fast.metal_kernel(
+        name="qwen3_5_mxfp8_gate_up",
+        input_names=["x", "ids", "up_w", "up_s", "gate_w", "gate_s"],
+        output_names=["up", "gate"],
+        ensure_row_contiguous=False,
+        header=r"""
+        #include <metal_simdgroup>
+        using namespace metal;
+
+        inline float4 routed_unpack(uint word) {
+            const ushort4 v = ushort4(as_type<uchar4>(word));
+            const ushort4 mag = v & 127u;
+            const ushort4 bits = (mag << 7) | (((mag + 1) >> 7) << 14) | ((v & 128u) << 8);
+            return float4(as_type<half4>(bits)) * 256.0f;
+        }
+
+        struct RoutedWeight {
+            const device uint* weight;
+            const device uchar* scales;
+            const constant int64_t* w_strides;
+            const constant int64_t* s_strides;
+        };
+
+        // MLX keeps a pitched batch if its inner matrix is contiguous.
+        // Otherwise it copies the matrix, making all dimensions contiguous.
+        inline bool routed_matrix_is_coalesced(const constant int64_t* s,
+                                               int columns, int rows, int experts) {
+            return s[2] != 1 || s[1] != columns ||
+                   experts == 1 || s[0] == int64_t(rows) * columns;
+        }
+
+        template <bool Coalesced>
+        inline float routed_product(RoutedWeight w, int r, int k, uint lane, float4 a, float4 b) {
+            auto codes = w.weight + r * w.w_strides[1] + (k / 4) * w.w_strides[2];
+            auto scales = w.scales + r * w.s_strides[1] + (k / 32) * w.s_strides[2];
+            constexpr uint scale_mask = Coalesced ? 7u : 3u;
+            uint exp = 0;
+            if (Coalesced && w.s_strides[2] == 1) {
+                if (lane == 0)
+                    exp = as_type<uint>(uchar4(*reinterpret_cast<const device packed_uchar4*>(scales)));
+                exp = (simd_broadcast(exp, 0) >> (lane & 24u)) & 255u;
+            } else {
+                if ((lane & scale_mask) == 0) exp = *scales;
+                exp = simd_shuffle(exp, ushort(lane & ~scale_mask));
+            }
+            float scale = as_type<float>((exp << 23) | (exp == 0 || exp == 255 ? 0x400000u : 0u));
+            const float4 first = routed_unpack(codes[0]);
+            if constexpr (Coalesced) {
+                return scale * dot(first, a);
+            }
+            const float4 second = routed_unpack(codes[w.w_strides[2]]);
+            float dot8 = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) dot8 += a[j] * first[j];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) dot8 += b[j] * second[j];
+            return scale * dot8;
+        }
+
+        template <typename T>
+        inline float4 routed_load4(const device T* x, int k, int64_t stride) {
+            if (stride == 1) {
+                auto data = reinterpret_cast<const device packed_vec<T, 4>*>(x + k);
+                return float4(vec<T, 4>(*data));
+            }
+            return float4(x[k * stride], x[(k + 1) * stride],
+                          x[(k + 2) * stride], x[(k + 3) * stride]);
+        }
+
+        template <typename T, bool Coalesced, bool Up, bool Gate>
+        inline void routed_project(const device T* x, int64_t stride, int K, uint lane,
+                                   RoutedWeight up_w, RoutedWeight gate_w,
+                                   device T* up, device T* gate) {
+            constexpr int values = Coalesced ? 4 : 8;
+            float up_acc[4] = {}, gate_acc[4] = {};
+            for (int k = int(lane) * values; k < K; k += 32 * values) {
+                float4 a = routed_load4(x, k, stride);
+                float4 b = Coalesced ? float4(0) : routed_load4(x, k + 4, stride);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if constexpr (Up) up_acc[r] += routed_product<Coalesced>(up_w, r, k, lane, a, b);
+                    if constexpr (Gate) gate_acc[r] += routed_product<Coalesced>(gate_w, r, k, lane, a, b);
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if constexpr (Up) {
+                    float sum = simd_sum(up_acc[r]);
+                    if (lane == 0) up[r] = T(sum);
+                }
+                if constexpr (Gate) {
+                    float sum = simd_sum(gate_acc[r]);
+                    if (lane == 0) gate[r] = T(sum);
+                }
+            }
+        }
+        """,
+        source=r"""
+        uint route = threadgroup_position_in_grid.z;
+        uint token = route / ROUTES;
+        uint expert = ids[token * ids_strides[0] + (route % ROUTES) * ids_strides[1]];
+        uint row = (threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup) * 4;
+        uint lane = thread_index_in_simdgroup;
+        const int K = x_shape[1], N = up_w_shape[1], E = up_w_shape[0];
+        auto up_out = up + size_t(route) * N + row;
+        auto gate_out = gate + size_t(route) * N + row;
+        if (expert >= uint(E)) {
+            if (lane == 0) for (int r = 0; r < 4; ++r) up_out[r] = gate_out[r] = T(0);
+            return;
+        }
+        auto input = x + token * x_strides[0];
+        RoutedWeight up_weight = {
+            up_w + expert * up_w_strides[0] + row * up_w_strides[1],
+            up_s + expert * up_s_strides[0] + row * up_s_strides[1], up_w_strides, up_s_strides};
+        RoutedWeight gate_weight = {
+            gate_w + expert * gate_w_strides[0] + row * gate_w_strides[1],
+            gate_s + expert * gate_s_strides[0] + row * gate_s_strides[1], gate_w_strides, gate_s_strides};
+
+        if constexpr (NATIVE_COALESCED) {
+            bool x_ready = x_strides[1] != 1 ||
+                ((x_shape[0] == 1 || x_strides[0] == K) &&
+                 (reinterpret_cast<ulong>(x) & (4 * sizeof(T) - 1)) == 0);
+            bool ids_ready = (ROUTES == 1 || ids_strides[1] == 1) &&
+                (x_shape[0] == 1 || ids_strides[0] == ROUTES);
+            bool up_ready = x_ready && ids_ready &&
+                routed_matrix_is_coalesced(up_w_strides, K / 4, N, E) &&
+                routed_matrix_is_coalesced(up_s_strides, K / 32, N, E);
+            bool gate_ready = x_ready && ids_ready &&
+                routed_matrix_is_coalesced(gate_w_strides, K / 4, N, E) &&
+                routed_matrix_is_coalesced(gate_s_strides, K / 32, N, E);
+            if (up_ready || gate_ready) {
+                #define PROJECT(C, U, G) routed_project<T, C, U, G>( \
+                    input, x_strides[1], K, lane, up_weight, gate_weight, up_out, gate_out)
+                if (up_ready && gate_ready) {
+                    PROJECT(true, true, true);
+                } else if (up_ready) {
+                    PROJECT(true, true, false);
+                    PROJECT(false, false, true);
+                } else {
+                    PROJECT(false, true, false);
+                    PROJECT(true, false, true);
+                }
+                #undef PROJECT
+                return;
+            }
+        }
+        routed_project<T, false, true, true>(
+            input, x_strides[1], K, lane, up_weight, gate_weight, up_out, gate_out);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _has_coalesced_mxfp8():
+    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    return str(info.get("architecture", "")).endswith("17d")
+
+
+def _mxfp8_gate_up(switch, x, ids):
+    from ..masked_quantized import supports_paired_mxfp8_qmv
+
+    up, gate = switch.up_proj, switch.gate_proj
+    if (
+        getattr(switch, "training", False)
+        or not 0 < ids.size <= 128
+        or x.dtype not in (mx.bfloat16, mx.float16)
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or not all(supports_paired_mxfp8_qmv(layer) for layer in (up, gate))
+        or up.weight.shape != gate.weight.shape
+        or up.input_dims != x.shape[-1]
+        or up.output_dims < 32
+        or up.output_dims % 32 != 0
+    ):
+        return None
+
+    output_shape = (*ids.shape, 1, up.output_dims)
+    return _mxfp8_moe_kernel()(
+        inputs=[x, ids.astype(mx.uint32), up.weight, up.scales, gate.weight, gate.scales],
+        template=[
+            ("T", x.dtype), ("ROUTES", ids.shape[-1]),
+            ("NATIVE_COALESCED", ids.size <= 64 and _has_coalesced_mxfp8()),
+        ],
+        grid=(up.output_dims * 8, 1, ids.size),
+        threadgroup=(256, 1, 1),
+        output_shapes=[output_shape, output_shape],
+        output_dtypes=[x.dtype, x.dtype],
+    )
 
 
 class Qwen3_5BatchInvariantForward:
@@ -175,10 +369,15 @@ class Qwen3_5BatchInvariantForward:
         top_k = indices.shape[-1]
         flat_x = x.reshape(batch * length, width)
         flat_indices = indices.reshape(batch * length, top_k)
-        flat_x = mx.expand_dims(flat_x, (-2, -3))
-
-        up = switch_mlp.up_proj(flat_x, flat_indices, sorted_indices=False)
-        gate = switch_mlp.gate_proj(flat_x, flat_indices, sorted_indices=False)
+        gate_up = None
+        if length <= 4 and os.environ.get("QWEN4_FUSED_MOE_GATE_UP") == "1":
+            gate_up = _mxfp8_gate_up(switch_mlp, flat_x, flat_indices)
+        if gate_up is None:
+            projected = mx.expand_dims(flat_x, (-2, -3))
+            up = switch_mlp.up_proj(projected, flat_indices, sorted_indices=False)
+            gate = switch_mlp.gate_proj(projected, flat_indices, sorted_indices=False)
+        else:
+            up, gate = gate_up
         output = switch_mlp.down_proj(
             switch_mlp.activation(up, gate),
             flat_indices,

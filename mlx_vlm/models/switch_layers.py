@@ -1,4 +1,5 @@
 import math
+import os
 from typing import Any, Optional, Tuple
 
 import mlx.core as mx
@@ -405,13 +406,41 @@ class SwitchGLU(nn.Module):
             # Expert partitioning must not lower GatherQMM's B/E >= 4
             # threshold: NVFP4 vector and matrix kernels round differently.
             sorted_indices = do_sort and indices.size >= 4 * self.num_experts
-        x_up = self.up_proj(x, idx, sorted_indices=sorted_indices)
-        x_gate = self.gate_proj(x, idx, sorted_indices=sorted_indices)
-        x = self.down_proj(
-            self.activation(x_up, x_gate),
-            idx,
-            sorted_indices=sorted_indices,
+        gate_proj, up_proj = self.gate_proj, self.up_proj
+        fused_swiglu = (
+            getattr(mx.fast, "gather_qmm_swiglu", None) if sorted_indices else None
         )
+        if (
+            callable(fused_swiglu)
+            and not self.training
+            and type(self.activation) is SwiGLU
+            and type(gate_proj) is type(up_proj) is QuantizedSwitchLinear
+            and gate_proj.mode == up_proj.mode == "mxfp8"
+            and gate_proj.group_size == up_proj.group_size
+            and gate_proj.bits == up_proj.bits
+            and gate_proj.get("biases") is None
+            and up_proj.get("biases") is None
+            and "bias" not in gate_proj
+            and "bias" not in up_proj
+            and os.environ.get("MLX_MXFP8_FUSED_SWIGLU", "1") != "0"
+        ):
+            activated = fused_swiglu(
+                x,
+                gate_proj.weight,
+                gate_proj.scales,
+                up_proj.weight,
+                up_proj.scales,
+                rhs_indices=idx,
+                sorted_indices=True,
+                group_size=gate_proj.group_size,
+                bits=gate_proj.bits,
+                mode=gate_proj.mode,
+            )
+        else:
+            x_up = up_proj(x, idx, sorted_indices=sorted_indices)
+            x_gate = gate_proj(x, idx, sorted_indices=sorted_indices)
+            activated = self.activation(x_up, x_gate)
+        x = self.down_proj(activated, idx, sorted_indices=sorted_indices)
 
         if do_sort:
             x = _scatter_unsort(x, inv_order, indices.shape)

@@ -40,6 +40,7 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
     # Reuse the released next-token head autoregressively with the shared
     # adaptive policy, using three drafts as the runtime ceiling.
     default_runtime_block_size = 4
+    adaptive_mtp_warmup_rounds = 8
     prefer_requested_block_size = False
 
     def __init__(self, config: Qwen4ExpMTPConfig):

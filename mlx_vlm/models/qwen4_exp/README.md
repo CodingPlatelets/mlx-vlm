@@ -137,3 +137,17 @@ python -m mlx_vlm.split_mtp \
   requesting both raises an explicit error to preserve the QSA indexer state.
 - Long image or video prompts may benefit from a smaller
   `--prefill-step-size` to reduce peak memory.
+
+
+## Continuous batching
+
+Each QSA row keeps its valid prefix in the physical slice from its left padding
+to its row tail. Unequal MTP acceptance updates these tails and the separate raw
+and pooled indexer cursors. The next verification appends at each row's tail.
+Attention and index ranking use those per-row bounds.
+
+Exact multimodal APC can restore the complete media prefix before embedding.
+Warm prefill embeds the uncached text suffix and computes its M-RoPE positions
+from the original prompt and media grid. Server requests that ask for log
+probabilities, logit bias, or penalties use target-only decoding. MTP acceptance
+metrics count the speculative rounds owned by the request.

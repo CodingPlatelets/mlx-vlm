@@ -39,18 +39,43 @@ def _reserve(x, needed, axis, step):
     return _pad(x, 0, rounded - capacity, axis)
 
 
-def _write(x, values, start, axis, step):
+def _write(x, values, start, axis, step, min_capacity=0):
     end = start + values.shape[axis]
+    needed = max(end, min_capacity)
     if x is None:
         shape = list(values.shape)
-        shape[axis] = (end + step - 1) // step * step
+        shape[axis] = (needed + step - 1) // step * step
         x = mx.zeros(shape, dtype=values.dtype)
     else:
-        x = _reserve(x, end, axis, step)
+        x = _reserve(x, needed, axis, step)
     index = [slice(None)] * x.ndim
     index[axis] = slice(start, end)
     x[tuple(index)] = values
     return x
+
+
+def _write_rows(buffer, values, starts, row_axis, token_axis, step, min_capacity=0):
+    """Scatter only the incoming suffix; equal tails use one slice update."""
+    if min(starts) == max(starts):
+        return _write(buffer, values, starts[0], token_axis, step, min_capacity)
+    width = values.shape[token_axis]
+    needed = max(max(starts) + width, min_capacity)
+    if buffer is None:
+        shape = list(values.shape)
+        shape[token_axis] = ceil(needed / step) * step
+        buffer = mx.zeros(shape, dtype=values.dtype)
+    else:
+        buffer = _reserve(buffer, needed, token_axis, step)
+    tokens = mx.array(starts)[:, None] + mx.arange(width)
+    if row_axis == -2 and values.ndim == 3:
+        tokens = tokens[None]
+    elif token_axis == 2:
+        tokens = tokens[:, None, :, None]
+    elif token_axis == 1:
+        tokens = tokens[..., None]
+    # Keep the owning wrapper so the old backing can be donated by MLX.
+    buffer[...] = mx.put_along_axis(buffer, tokens, values, axis=token_axis)
+    return buffer
 
 
 def _position_rank(x, dimensions, axes=3):
@@ -77,6 +102,16 @@ class _QSAIndexerCache:
         self._index_keys = self._index_positions = self._index_blocks = None
         self.index_offset = self._index_block_count = 0
         self.index_block_ratio = None
+        self._prefill_capacity = 0
+
+    def reserve(self, min_capacity_tokens):
+        """Allocate each plane on its next write, when its layout is known."""
+        self._prefill_capacity = max(self._prefill_capacity, int(min_capacity_tokens))
+
+    def reserve_prefill(self, additional_tokens):
+        storage = self._kv_storage
+        end = storage.offset if storage is self else storage._idx
+        self.reserve(max(end, self.index_offset) + int(additional_tokens))
 
     @property
     def index_keys(self):
@@ -123,8 +158,12 @@ class _QSAIndexerCache:
             elif previous.ndim == 2 and position_ids.ndim == 3:
                 previous = _position_rank(previous, 3, position_ids.shape[0])
         start = self.index_offset
-        self._index_keys = _write(self._index_keys, keys, start, 1, self.step)
-        self._index_positions = _write(previous, position_ids, start, -1, self.step)
+        self._index_keys = _write(
+            self._index_keys, keys, start, 1, self.step, self._prefill_capacity
+        )
+        self._index_positions = _write(
+            previous, position_ids, start, -1, self.step, self._prefill_capacity
+        )
         self.index_offset += keys.shape[1]
         return self.index_keys, self.index_position_ids
 
@@ -137,7 +176,8 @@ class _QSAIndexerCache:
         keys = self.encode_index_blocks(keys)
         start = self._index_block_count
         self._index_blocks = _write(
-            self._index_blocks, keys, start, 2, max(1, self.step // ratio)
+            self._index_blocks, keys, start, 2, max(1, self.step // ratio),
+            self._prefill_capacity // ratio,
         )
         self._index_block_count += keys.shape[2]
         self.index_block_ratio = ratio
@@ -199,6 +239,38 @@ class _QSAIndexerCache:
     @property
     def _kv_storage(self):
         return self
+
+    def speculative_rollback(self):
+        # QSA only writes at or beyond its current row ends. Preserve the
+        # cursors and existing array wrappers without pinning their buffers.
+        storage = self._kv_storage
+        layer_state = self.__dict__.copy()
+        storage_state = storage.__dict__.copy() if storage is not self else None
+
+        def restore():
+            # Keep the grown append buffers when their layout stayed compatible.
+            # The invalid suffix is invisible and will be overwritten on reuse.
+            for name in ("_index_keys", "_index_positions", "_index_blocks"):
+                old, new = layer_state[name], getattr(self, name)
+                same_layout = name != "_index_blocks" or (
+                    self.index_block_ratio == layer_state["index_block_ratio"]
+                )
+                if (
+                    same_layout and old is not None and new is not None
+                    and old.ndim == new.ndim and old.dtype == new.dtype
+                ):
+                    layer_state[name] = new
+            original = layer_state if storage_state is None else storage_state
+            for name in ("keys", "values"):
+                if original[name] is not None:
+                    original[name] = getattr(storage, name)
+            self.__dict__.clear()
+            self.__dict__.update(layer_state)
+            if storage_state is not None:
+                storage.__dict__.clear()
+                storage.__dict__.update(storage_state)
+
+        return restore
 
     def prefix_cache_snapshot(self):
         return {"state": self.state, "meta_state": self.meta_state}
@@ -298,6 +370,32 @@ class _QSAIndexerCache:
 
 
 class _QSASingleCache(_QSAIndexerCache):
+    def _append_kv(self, keys, values):
+        start = self.offset
+
+        def append(planes, x):
+            parts = self._pack(x)
+            if isinstance(parts, tuple) and planes is None:
+                codes, scales, biases = parts
+                # Match QuantizedKVCache's scale dtype on initial allocation.
+                parts = (codes, scales.astype(keys.dtype), biases.astype(keys.dtype))
+                planes = (None,) * len(parts)
+            return tree_map(
+                lambda plane, part: _write(
+                    plane, part, start, 2, self.step, self._prefill_capacity
+                ),
+                planes, parts,
+            )
+
+        self.keys, self.values = append(self.keys, keys), append(self.values, values)
+        self.offset += keys.shape[2]
+        return tree_map(lambda x: x[..., :self.offset, :], (self.keys, self.values))
+
+    def update_and_fetch(self, keys, values):
+        if self.offset < self._prefill_capacity:
+            return self._append_kv(keys, values)
+        return super().update_and_fetch(keys, values)
+
     @property
     def state(self):
         keys, values = (None, None) if self.keys is None else super().state
@@ -397,7 +495,13 @@ class _QSASingleCache(_QSAIndexerCache):
         if index is not None:
             index = _pad(index, pad, 0, 1)
             positions = _pad(positions, pad, 0, -1)
-        batch.state = _copy_arrays((kv_state, index, positions, blocks, ratio))
+        block_count = 0 if blocks is None else blocks.shape[2]
+        tails = (
+            (self.offset + pad if keys is not None else 0,),
+            (self.index_offset + pad if index is not None else 0,),
+            (block_count,), tuple(padding),
+        )
+        batch.state = _copy_arrays((kv_state, index, positions, blocks, ratio, tails))
         return batch
 
 
@@ -407,6 +511,9 @@ class QSAKVCache(_QSASingleCache, KVCache):
     def __init__(self, *, indexer_kv_dtype=None):
         super().__init__()
         self._init_indexer(indexer_kv_dtype)
+
+    def _pack(self, x):
+        return x
 
     def to_quantized(self, group_size=64, bits=4):
         base = super().to_quantized(group_size=group_size, bits=bits)
@@ -431,6 +538,9 @@ class QSAQuantizedKVCache(_QSASingleCache, QuantizedKVCache):
     def __init__(self, group_size=64, bits=8, *, indexer_kv_dtype=None):
         super().__init__(group_size=group_size, bits=bits)
         self._init_indexer(indexer_kv_dtype)
+
+    def _pack(self, x):
+        return tuple(mx.quantize(x, group_size=self.group_size, bits=self.bits))
 
     @property
     def meta_state(self):
@@ -457,27 +567,12 @@ class QSAQuantizedKVCache(_QSASingleCache, QuantizedKVCache):
 class _NVFP4Storage:
     mode = NVFP4_SCHEME
 
-    def _append_nvfp4(self, keys, values, start):
+    def _append_nvfp4(self, keys, values, start, min_capacity=0):
         def append(planes, x):
-            # The MLX CPU fallback packs two groups at a time. A model with
-            # an odd total number of groups needs a temporary second group.
-            dim = x.shape[-1]
-            pad = NVFP4_GROUP_SIZE if x.size % (2 * NVFP4_GROUP_SIZE) else 0
-            packed = mx.quantize(
-                _pad(x, 0, pad, -1),
-                group_size=NVFP4_GROUP_SIZE,
-                bits=NVFP4_BITS,
-                mode=NVFP4_SCHEME,
-            )
-            if pad:
-                codes, scales = packed
-                packed = (
-                    codes[..., : dim * NVFP4_BITS // 32],
-                    scales[..., : dim // NVFP4_GROUP_SIZE],
-                )
+            packed = self.pack(x)
             previous = (None, None) if planes is None else planes
             return tuple(
-                _write(buffer, part, start, 2, self.step)
+                _write(buffer, part, start, 2, self.step, min_capacity)
                 for buffer, part in zip(previous, packed)
             )
 
@@ -486,6 +581,26 @@ class _NVFP4Storage:
         self.keys, self.values = packed_keys, packed_values
         end = start + keys.shape[2]
         return tree_map(lambda x: x[..., :end, :], (packed_keys, packed_values))
+
+    @staticmethod
+    def pack(x):
+        # The MLX CPU fallback packs two groups at a time. A model with
+        # an odd total number of groups needs a temporary second group.
+        dim = x.shape[-1]
+        pad = NVFP4_GROUP_SIZE if x.size % (2 * NVFP4_GROUP_SIZE) else 0
+        packed = mx.quantize(
+            _pad(x, 0, pad, -1),
+            group_size=NVFP4_GROUP_SIZE,
+            bits=NVFP4_BITS,
+            mode=NVFP4_SCHEME,
+        )
+        if pad:
+            codes, scales = packed
+            packed = (
+                codes[..., : dim * NVFP4_BITS // 32],
+                scales[..., : dim // NVFP4_GROUP_SIZE],
+            )
+        return tuple(packed)
 
     @staticmethod
     def dequantize(keys, values, *, dtype):
@@ -517,7 +632,7 @@ class QSANVFP4KVCache(_NVFP4Storage, QSAQuantizedKVCache):
         )
 
     def update_and_fetch(self, keys, values):
-        result = self._append_nvfp4(keys, values, self.offset)
+        result = self._append_nvfp4(keys, values, self.offset, self._prefill_capacity)
         self.offset += keys.shape[2]
         return result
 
@@ -558,7 +673,15 @@ class BatchQSAKVCache(_QSAIndexerCache):
 
     def __init__(self, left_padding=(0,), *, indexer_kv_dtype=None):
         self.kv_cache = BatchKVCache([int(pad) for pad in left_padding])
+        self._init_batch(left_padding, indexer_kv_dtype)
+
+    def _init_batch(self, left_padding, indexer_kv_dtype):
         self._init_indexer(indexer_kv_dtype)
+        self.left_padding_host = tuple(map(int, left_padding))
+        self.row_ends = (0,) * len(self.left_padding_host)
+        self.index_row_ends = self.row_ends
+        self.index_block_counts = self.row_ends
+        self._right_padding_host = None
 
     @property
     def _kv_storage(self):
@@ -587,6 +710,7 @@ class BatchQSAKVCache(_QSAIndexerCache):
     @left_padding.setter
     def left_padding(self, value):
         self.kv_cache.left_padding = value
+        self.left_padding_host = tuple(map(int, value.tolist()))
 
     @property
     def _idx(self):
@@ -594,74 +718,207 @@ class BatchQSAKVCache(_QSAIndexerCache):
 
     @property
     def batch_size(self):
-        return self.offset.shape[0]
+        return len(self.row_ends)
+
+    def _set_ends(self, ends):
+        self.row_ends = tuple(ends)
+        self.kv_cache._idx = max(self.row_ends, default=0)
+        self.offset = mx.array(
+            [end - pad for end, pad in zip(self.row_ends, self.left_padding_host)],
+            dtype=mx.int32,
+        )
+
+    def set_prefill_offsets(self, offsets):
+        """Keep negative logical offsets for rows still consuming left padding."""
+        pads = tuple(end - off for end, off in zip(self.row_ends, offsets))
+        if pads != self.left_padding_host:
+            self.left_padding_host = pads
+            self.kv_cache.left_padding = mx.array(pads, dtype=mx.int32)
+            self._set_ends(self.row_ends)
+
+    def _pack(self, x):
+        return x
 
     def update_and_fetch(self, keys, values):
-        return self.kv_cache.update_and_fetch(keys, values)
+        width = keys.shape[2]
+        storage = self.kv_cache
 
-    def prepare(self, **kwargs):
-        self.kv_cache.prepare(**kwargs)
+        def append(old, new):
+            if isinstance(new, tuple) and old is None:
+                old = (None,) * len(new)
+            return tree_map(
+                lambda buffer, part: _write_rows(
+                    buffer, part, self.row_ends, 0, 2, self.step, self._prefill_capacity
+                ),
+                old, new,
+            )
+
+        storage.keys = append(storage.keys, self._pack(keys))
+        storage.values = append(storage.values, self._pack(values))
+        self._set_ends(end + width for end in self.row_ends)
+        return tree_map(lambda x: x[..., :self._idx, :], (self.keys, self.values))
+
+    def update_indexer(self, keys, position_ids):
+        if position_ids.ndim not in (2, 3) or position_ids.shape[-2:] != keys.shape[:2]:
+            raise ValueError("QSA index positions must match the batch and token axes")
+        previous = self._index_positions
+        # M-RoPE positions fit in 32 bits. Metal's indexed updates cannot
+        # write int64 planes, including older text-mask derived positions.
+        position_ids = position_ids.astype(mx.int32)
+        if previous is not None and previous.dtype != mx.int32:
+            previous = previous.astype(mx.int32)
+        if previous is not None:
+            if previous.ndim == 3 and position_ids.ndim == 2:
+                position_ids = _position_rank(position_ids, 3, previous.shape[0])
+            elif previous.ndim == 2 and position_ids.ndim == 3:
+                previous = _position_rank(previous, 3, position_ids.shape[0])
+        self._index_keys = _write_rows(
+            self._index_keys, keys, self.index_row_ends, 0, 1, self.step,
+            self._prefill_capacity,
+        )
+        self._index_positions = _write_rows(
+            previous, position_ids, self.index_row_ends, -2, -1, self.step,
+            self._prefill_capacity,
+        )
+        self.index_row_ends = tuple(end + keys.shape[1] for end in self.index_row_ends)
+        self.index_offset = max(self.index_row_ends, default=0)
+        return self.index_keys, self.index_position_ids
+
+    @property
+    def index_block_keys(self):
+        """Common valid pooled prefix, retained for cache inspection callers."""
+        blocks = self.all_index_block_keys
+        return None if blocks is None else blocks[:, :, :min(self.index_block_counts, default=0)]
+
+    @index_block_keys.setter
+    def index_block_keys(self, value):
+        _QSAIndexerCache.index_block_keys.fset(self, value)
+
+    @property
+    def all_index_block_keys(self):
+        return _QSAIndexerCache.index_block_keys.fget(self)
+
+    @property
+    def _index_state(self):
+        return (
+            self.index_keys, self.index_position_ids,
+            self.all_index_block_keys, self.index_block_ratio,
+        )
+
+    @_index_state.setter
+    def _index_state(self, state):
+        _QSAIndexerCache._index_state.fset(self, state)
+
+    def append_index_blocks(self, keys, ratio):
+        first = self._index_block_count if self.index_block_ratio == ratio else 0
+        return self.store_index_blocks(
+            keys, ratio, (first,) * self.batch_size,
+            (first + keys.shape[2],) * self.batch_size,
+        )
+
+    def store_index_blocks(self, keys, ratio, starts, counts):
+        previous = self._index_blocks if self.index_block_ratio == ratio else None
+        self._index_blocks = _write_rows(
+            previous, self.encode_index_blocks(keys),
+            starts, 0, 2, max(1, self.step // ratio),
+            self._prefill_capacity // ratio,
+        )
+        self.index_block_counts = tuple(counts)
+        self._index_block_count = max(counts, default=0)
+        self.index_block_ratio = ratio
+        return self.all_index_block_keys
+
+    def clear_index_blocks(self):
+        super().clear_index_blocks()
+        self.index_block_counts = (0,) * self.batch_size
+
+    def prepare(self, *, left_padding=None, lengths=None, right_padding=None):
+        if left_padding is not None:
+            pads = tuple(map(int, left_padding))
+            self.kv_cache.prepare(left_padding=pads)
+            self.left_padding_host = tuple(a + b for a, b in zip(self.left_padding_host, pads))
+        if right_padding is not None:
+            self._right_padding_host = tuple(map(int, right_padding))
+            self.kv_cache.prepare(right_padding=self._right_padding_host)
 
     def finalize(self):
-        padding = self.kv_cache._right_padding
-        if padding is None:
+        padding = self._right_padding_host
+        if padding is None and self.kv_cache._right_padding is not None:
+            padding = self.kv_cache._right_padding.tolist()
+        self._right_padding_host = self.kv_cache._right_padding = None
+        if padding is None or not any(padding) or self.empty():
             return
-        self.kv_cache._right_padding = None
-        self.trim_right(padding)
+
+        # Finalizing right-padded prefill preserves the BatchKVCache contract:
+        # move the prefill padding to the left. Speculative rejection instead
+        # calls trim_right directly and never moves the retained prefix.
+        shift = mx.array(padding, dtype=mx.int32)
+        self.kv_cache.keys, self.kv_cache.values = tree_map(
+            lambda plane: dynamic_roll(plane, shift[:, None], axis=2),
+            (self.keys, self.values),
+        )
+        if self._index_keys is not None:
+            self._index_keys = dynamic_roll(self._index_keys, shift, axis=1)
+            position_shift = shift[None] if self._index_positions.ndim == 3 else shift
+            self._index_positions = dynamic_roll(
+                self._index_positions, position_shift, axis=self._index_positions.ndim - 1
+            )
+        self.left_padding_host = tuple(a + b for a, b in zip(self.left_padding_host, padding))
+        self.kv_cache.left_padding = mx.array(self.left_padding_host, dtype=mx.int32)
+        self._set_ends(self.row_ends)
+        self._set_index_ends(self.index_row_ends)
 
     def trim_right(self, right_padding):
-        padding = mx.array(right_padding, dtype=mx.int32)
-        if padding.shape != self.offset.shape:
-            raise ValueError("QSA right trim requires a count for each batch row")
-        if self.empty() or not self._idx or not any(padding.tolist()):
+        padding = tuple(map(int, right_padding))
+        if len(padding) != self.batch_size or any(
+            not 0 <= n <= end - pad
+            for n, end, pad in zip(padding, self.row_ends, self.left_padding_host)
+        ):
+            raise ValueError("QSA right trim exceeds the valid tokens in a batch row")
+        if not any(padding):
             return
-        storage = self.kv_cache
-        keys, values = storage.state[:2]
-        keys, values = tree_map(
-            lambda x: dynamic_roll(x, padding[:, None], axis=2), (keys, values)
-        )
-        storage.state = (
-            keys,
-            values,
-            self.offset - padding,
-            self.left_padding + padding,
-        )
-        if self._index_keys is not None and self.index_offset:
-            keys = dynamic_roll(self.index_keys, padding, axis=1)
-            positions = self.index_position_ids
-            position_shift = padding[None] if positions.ndim == 3 else padding
-            self.index_keys = keys
-            self.index_position_ids = dynamic_roll(
-                positions, position_shift, axis=positions.ndim - 1
+        self._set_ends(end - n for end, n in zip(self.row_ends, padding))
+        self._set_index_ends(max(0, end - n) for end, n in zip(self.index_row_ends, padding))
+
+    def _set_index_ends(self, ends):
+        self.index_row_ends = tuple(ends)
+        self.index_offset = max(self.index_row_ends, default=0)
+        if self.index_block_ratio:
+            self.index_block_counts = tuple(
+                min(count, max(0, end - pad) // self.index_block_ratio)
+                for count, end, pad in zip(
+                    self.index_block_counts, self.index_row_ends, self.left_padding_host
+                )
             )
-        # Moving padding to the left keeps the existing logical block origins.
-        # Only the common prefix of complete blocks can survive for every row.
-        self.trim_indexer_to(self.index_offset)
+            self._index_block_count = max(self.index_block_counts, default=0)
 
     def trim_indexer_to(self, length):
-        super().trim_indexer_to(length)
-        if self._index_block_count and self.batch_size:
-            common_tokens = self.index_offset - int(self.left_padding.max().item())
-            self.trim_index_blocks_to(common_tokens // self.index_block_ratio)
+        self._set_index_ends(min(end, int(length)) for end in self.index_row_ends)
 
-    def make_mask(self, *args, **kwargs):
-        return self.kv_cache.make_mask(*args, **kwargs)
+    def make_mask(self, N, **kwargs):
+        queries = mx.array(self.row_ends)[:, None, None] + mx.arange(N)[None, :, None]
+        keys = mx.arange(self._idx + N)
+        return ((keys <= queries) & (keys >= self.left_padding[:, None, None]))[:, None]
 
     def filter(self, batch_indices):
-        batch_indices = mx.array(batch_indices, dtype=mx.int32)
-        previous_length = self._idx
-        if len(batch_indices) == 0:
-            if self.keys is not None:
-                self.kv_cache.keys, self.kv_cache.values = tree_map(
-                    lambda x: x[:0], (self.keys, self.values)
-                )
-            self.offset, self.left_padding = self.offset[:0], self.left_padding[:0]
-            pending = self.kv_cache._right_padding
-            if pending is not None:
-                self.kv_cache._right_padding = pending[:0]
-        else:
-            self.kv_cache.filter(batch_indices)
-        self._filter_index(batch_indices, previous_length - self._idx)
+        rows = tuple(map(int, batch_indices))
+        indices = mx.array(rows, dtype=mx.int32)
+        pads = tuple(self.left_padding_host[i] for i in rows)
+        shift = min(min(pads, default=0), min((self.row_ends[i] for i in rows), default=0))
+        self.kv_cache.keys, self.kv_cache.values = tree_map(
+            lambda x: None if x is None else x[indices, :, shift:],
+            (self.keys, self.values),
+        )
+        self.left_padding_host = tuple(pad - shift for pad in pads)
+        self.kv_cache.left_padding = mx.array(self.left_padding_host, dtype=mx.int32)
+        self._set_ends(self.row_ends[i] - shift for i in rows)
+        self._filter_index(indices, shift)
+        self.index_block_counts = tuple(self.index_block_counts[i] for i in rows)
+        self._set_index_ends(max(0, self.index_row_ends[i] - shift) for i in rows)
+        if self.kv_cache._right_padding is not None:
+            self.kv_cache._right_padding = self.kv_cache._right_padding[indices]
+        if self._right_padding_host is not None:
+            self._right_padding_host = tuple(self._right_padding_host[i] for i in rows)
 
     def _layout_kwargs(self):
         return {"indexer_kv_dtype": self.indexer_kv_dtype}
@@ -672,7 +929,7 @@ class BatchQSAKVCache(_QSAIndexerCache):
             or self._layout_kwargs() != other._layout_kwargs()
         ):
             raise TypeError("Cannot extend QSA batches with different cache layouts")
-        target = max(self._idx, other._idx)
+        target = max(self._idx, other._idx, self.index_offset, other.index_offset)
         index_state = self._join_index([self, other], target)
         right_a, right_b = self.kv_cache._right_padding, other.kv_cache._right_padding
         if right_a is not None or right_b is not None:
@@ -704,16 +961,27 @@ class BatchQSAKVCache(_QSAIndexerCache):
             keys, values = tree_map(
                 lambda a, b: mx.concatenate((a, b)), aligned(self), aligned(other)
             )
-        offsets = mx.concatenate((self.offset, other.offset))
-        padding = mx.concatenate(
-            (
-                self.left_padding + target - self._idx,
-                other.left_padding + target - other._idx,
-            )
+        rows = (self, other)
+        shifts = [target - row._idx for row in rows]
+        ends = tuple(end + shift for row, shift in zip(rows, shifts) for end in row.row_ends)
+        self.left_padding_host = tuple(
+            pad + shift for row, shift in zip(rows, shifts) for pad in row.left_padding_host
         )
-        self.kv_cache.state = (keys, values, offsets, padding)
+        self.index_row_ends = tuple(
+            end + shift
+            for row, shift in zip(rows, shifts) for end in row.index_row_ends
+        )
+        self.kv_cache.keys, self.kv_cache.values = keys, values
+        self.kv_cache.left_padding = mx.array(self.left_padding_host, dtype=mx.int32)
+        self._set_ends(ends)
         self.kv_cache._right_padding = pending
+        self._right_padding_host = None
+        block_counts = self.index_block_counts + other.index_block_counts
         self._index_state = index_state
+        self.index_block_counts = (
+            block_counts if self._index_blocks is not None else (0,) * self.batch_size
+        )
+        self._set_index_ends(self.index_row_ends)
 
     @staticmethod
     def _join_index(rows, target):
@@ -724,7 +992,8 @@ class BatchQSAKVCache(_QSAIndexerCache):
         shape = sample.index_position_ids.shape
         key_parts, position_parts = [], []
         for row in rows:
-            left = target - row.index_offset
+            length = row._idx if isinstance(row, BatchQSAKVCache) else row.offset
+            left = target - length
             keys, positions = row.index_keys, row.index_position_ids
             if keys is None:
                 batch_size = row.batch_size if isinstance(row, BatchQSAKVCache) else 1
@@ -736,16 +1005,25 @@ class BatchQSAKVCache(_QSAIndexerCache):
                     (*shape[:-2], batch_size, 0), dtype=sample.index_position_ids.dtype
                 )
             positions = _position_rank(positions, len(shape), shape[0])
-            key_parts.append(_pad(keys, left, 0, 1))
-            position_parts.append(_pad(positions, left, 0, -1))
-        blocks = [row.index_block_keys for row in rows]
-        ratios = {row.index_block_ratio for row in rows}
-        if len(ratios) == 1 and all(part is not None for part in blocks):
-            common_blocks = min(part.shape[2] for part in blocks)
-            block_state = (
-                mx.concatenate([part[:, :, :common_blocks] for part in blocks]),
-                ratios.pop(),
-            )
+            key_parts.append(_pad(keys, left, length - keys.shape[1], 1))
+            position_parts.append(_pad(positions, left, length - positions.shape[-1], -1))
+        blocks = [
+            row.all_index_block_keys if isinstance(row, BatchQSAKVCache) else row.index_block_keys
+            for row in rows
+        ]
+        ratios = {row.index_block_ratio for row, block in zip(rows, blocks) if block is not None}
+        if len(ratios) == 1:
+            template = next(part for part in blocks if part is not None)
+            target_blocks = max(part.shape[2] for part in blocks if part is not None)
+            block_parts = []
+            for row, part in zip(rows, blocks):
+                if part is None:
+                    batch = row.batch_size if isinstance(row, BatchQSAKVCache) else 1
+                    part = mx.zeros(
+                        (batch, template.shape[1], 0, template.shape[3]), dtype=template.dtype
+                    )
+                block_parts.append(_pad(part, 0, target_blocks - part.shape[2], 2))
+            block_state = mx.concatenate(block_parts), ratios.pop()
         else:
             block_state = None, None
         return (
@@ -756,18 +1034,23 @@ class BatchQSAKVCache(_QSAIndexerCache):
 
     def extract(self, idx):
         idx = _row_index(idx, self.batch_size)
-        start = int(self.left_padding[idx].item())
-        end = self._idx
+        start = self.left_padding_host[idx]
+        end = self.row_ends[idx]
         cache = self.single_type(**self._layout_kwargs())
         keys, values = self.keys, self.values
         if keys is not None:
             keys, values = tree_map(
                 lambda x: mx.contiguous(x[idx : idx + 1, :, start:end]), (keys, values)
             )
-        cache.state = (keys, values, *self._index_row(idx, start, end))
+        index, positions, blocks, ratio = self._index_row(idx, start, end)
+        if blocks is not None:
+            blocks = blocks[:, :, :self.index_block_counts[idx]]
+        cache.state = (keys, values, index, positions, blocks, ratio)
         cache.trim_indexer_to(cache.offset)
         pending = self.kv_cache._right_padding
-        if pending is not None:
+        if self._right_padding_host is not None:
+            cache._right_padding = self._right_padding_host[idx]
+        elif pending is not None:
             cache._right_padding = int(pending[idx].item())
         return cache
 
@@ -811,21 +1094,33 @@ class BatchQSAKVCache(_QSAIndexerCache):
 
             keys = stack(sample.keys, [state[0] for state in states])
             values = stack(sample.values, [state[1] for state in states])
-            out.kv_cache.state = (keys, values, mx.array(lengths), out.left_padding)
+            out.kv_cache.keys, out.kv_cache.values = keys, values
+            out._set_ends([target] * len(rows))
         out._index_state = cls._join_index(rows, target)
+        out.index_row_ends = tuple(
+            pad + row.index_offset for pad, row in zip(padding, rows)
+        ) if out._index_keys is not None else (0,) * len(rows)
+        out.index_block_counts = tuple(
+            min(row._index_block_count, out._index_block_count) for row in rows
+        )
         pending = [getattr(row, "_right_padding", None) for row in rows]
         padding = [
             int(pad if isinstance(pad, int) else pad[0]) if pad is not None else 0
             for pad in pending
         ]
         if any(padding):
+            out._right_padding_host = tuple(padding)
             out.kv_cache._right_padding = mx.array(padding)
         return out
 
     def trim(self, n):
-        trimmed = self.kv_cache.trim(max(0, int(n)))
-        self.trim_indexer_to(self._idx)
-        return trimmed
+        old_end = self._idx
+        n = max(0, int(n))
+        self.trim_right([
+            min(n, max(0, end - pad))
+            for end, pad in zip(self.row_ends, self.left_padding_host)
+        ])
+        return old_end - self._idx
 
     def size(self):
         return self._idx
@@ -838,7 +1133,13 @@ class BatchQSAKVCache(_QSAIndexerCache):
 
     @property
     def state(self):
-        return self.kv_cache.state, *self._index_state
+        return (
+            self.kv_cache.state, *self._index_state,
+            (
+                self.row_ends, self.index_row_ends, self.index_block_counts,
+                self.left_padding_host,
+            ),
+        )
 
     @state.setter
     def state(self, state):
@@ -853,8 +1154,20 @@ class BatchQSAKVCache(_QSAIndexerCache):
             )
             if kv_state[0] is None:
                 self.kv_cache._idx = 0
-        self.kv_cache._right_padding = None
+        self.kv_cache._right_padding = self._right_padding_host = None
+        tails = index_state.pop() if len(index_state) == 5 else None
+        self.left_padding_host = (
+            tuple(tails[3]) if tails is not None and len(tails) == 4
+            else tuple(map(int, self.kv_cache.left_padding.tolist()))
+        )
         self._index_state = index_state
+        if tails is None:
+            tails = (
+                (self._idx,) * len(self.left_padding_host),
+                (self.index_offset,) * len(self.left_padding_host),
+                (self._index_block_count,) * len(self.left_padding_host),
+            )
+        self.row_ends, self.index_row_ends, self.index_block_counts = map(tuple, tails[:3])
 
     @property
     def meta_state(self):
@@ -868,14 +1181,17 @@ class BatchQSAKVCache(_QSAIndexerCache):
         if type(self) is not BatchQSAKVCache:
             raise TypeError("NVFP4 conversion requires floating-point QSA KV")
         out = BatchQSANVFP4KVCache(
-            self.left_padding.tolist(), indexer_kv_dtype=self.indexer_kv_dtype
+            self.left_padding_host, indexer_kv_dtype=self.indexer_kv_dtype
         )
         keys, values = self.kv_cache.state[:2]
         if keys is not None:
             out.update_and_fetch(keys, values)
-            out.offset = mx.array(self.offset)
+            out._set_ends(self.row_ends)
         out.kv_cache._right_padding = self.kv_cache._right_padding
         out._index_state = _copy_arrays(self._index_state)
+        out.index_row_ends = self.index_row_ends
+        out.index_block_counts = self.index_block_counts
+        out._right_padding_host = self._right_padding_host
         return out
 
 
@@ -890,7 +1206,10 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         self.kv_cache = BatchQuantizedKVCache(
             [int(pad) for pad in left_padding], group_size=group_size, bits=bits
         )
-        self._init_indexer(indexer_kv_dtype)
+        self._init_batch(left_padding, indexer_kv_dtype)
+
+    def _pack(self, x):
+        return tuple(mx.quantize(x, group_size=self.group_size, bits=self.bits))
 
     @property
     def group_size(self):
@@ -926,7 +1245,9 @@ class BatchQSANVFP4KVCache(BatchQSAQuantizedKVCache):
 
     def __init__(self, left_padding=(0,), *, indexer_kv_dtype=None):
         self.kv_cache = _BatchNVFP4Storage([int(pad) for pad in left_padding])
-        self._init_indexer(indexer_kv_dtype)
+        self._init_batch(left_padding, indexer_kv_dtype)
+
+    _pack = staticmethod(_NVFP4Storage.pack)
 
     def _layout_kwargs(self):
         return BatchQSAKVCache._layout_kwargs(self)
