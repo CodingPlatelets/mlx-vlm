@@ -1,7 +1,9 @@
 """Qwen4 QSA caches, including the indexer's independently appended history."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from math import ceil
+from weakref import WeakSet
 
 import mlx.core as mx
 from mlx.utils import tree_map
@@ -21,6 +23,83 @@ from ..cache import (
     cache_nbytes,
     dynamic_roll,
 )
+from .qsa_kernel import _FP8_ENCODE_HEADER, _metal_available, _metal_kernel
+
+
+_NVFP4_APPEND_HEADER = _FP8_ENCODE_HEADER + r"""
+inline uint qsa_encode_e2m1(float value) {
+    if (isnan(value)) return 7u;
+    const float x = abs(value);
+    const uint sign = signbit(value) ? 8u : 0u;
+    const uint magnitude = uint(x > 0.25f) + uint(x >= 0.75f) + uint(x > 1.25f)
+        + uint(x >= 1.75f) + uint(x > 2.5f) + uint(x >= 3.5f) + uint(x > 5.0f);
+    return sign | magnitude;
+}
+"""
+
+_NVFP4_APPEND_SOURCE = r"""
+    const uint d = thread_position_in_grid.x;
+    const uint rows = keys_shape[2];
+    const uint row = thread_position_in_grid.y;
+    const uint token = row % rows;
+    const uint head = (row / rows) % keys_shape[1];
+    const uint batch = row / (rows * keys_shape[1]);
+    const bool value_plane = thread_position_in_grid.z != 0;
+    const float x = value_plane
+        ? float(values[qsa_row(values_strides, batch, head, token) + d * values_strides[3]])
+        : float(keys[qsa_row(keys_strides, batch, head, token) + d * keys_strides[3]]);
+    const uint lane = thread_index_in_simdgroup;
+    const float max_l = simd_max(lane < 16 ? abs(x) : 0.0f);
+    const float max_r = simd_max(lane >= 16 ? abs(x) : 0.0f);
+    const uchar scale = qsa_encode_e4m3((lane < 16 ? max_l : max_r) / 6.0f);
+    const float decoded = float(qsa_e4m3_half(scale));
+    const uint nibble = qsa_encode_e2m1(x * (decoded == 0.0f ? 0.0f : 1.0f / decoded));
+    uint word = nibble << ((lane % 8u) * 4u);
+    word |= simd_shuffle_xor(word, ushort(1));
+    word |= simd_shuffle_xor(word, ushort(2));
+    word |= simd_shuffle_xor(word, ushort(4));
+    const size_t index = size_t(row) * D + d;
+    if ((d & 15u) == 0u) {
+        if (value_plane) value_scales[index / 16] = scale;
+        else key_scales[index / 16] = scale;
+    }
+    if ((d & 7u) == 0u) {
+        if (value_plane) value_codes[index / 8] = word;
+        else key_codes[index / 8] = word;
+    }
+"""
+
+
+def _pack_nvfp4_tails(keys, values):
+    if (
+        keys.shape != values.shape
+        or keys.dtype != values.dtype
+        or keys.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or keys.ndim != 4
+        or not keys.size
+        or not 1 <= keys.shape[2] <= 8
+        or keys.shape[-1] < 32
+        or keys.shape[-1] % 32
+        or not _metal_available()
+    ):
+        return None
+    batch, heads, tokens, dim = keys.shape
+    codes_shape = (batch, heads, tokens, dim // 8)
+    scales_shape = (batch, heads, tokens, dim // 16)
+    kernel = _metal_kernel(
+        "nvfp4_pack_tails", ("keys", "values"),
+        ("key_codes", "key_scales", "value_codes", "value_scales"),
+        _NVFP4_APPEND_SOURCE, _NVFP4_APPEND_HEADER,
+    )
+    kc, ks, vc, vs = kernel(
+        inputs=[keys, values],
+        template=[("D", dim)],
+        grid=(dim, batch * heads * tokens, 2),
+        threadgroup=(32, 1, 1),
+        output_shapes=[codes_shape, scales_shape, codes_shape, scales_shape],
+        output_dtypes=[mx.uint32, mx.uint8, mx.uint32, mx.uint8],
+    )
+    return (kc, ks), (vc, vs)
 
 
 def _pad(x, left, right, axis):
@@ -39,7 +118,60 @@ def _reserve(x, needed, axis, step):
     return _pad(x, 0, rounded - capacity, axis)
 
 
-def _write(x, values, start, axis, step, min_capacity=0):
+def _restore_write_input(buffer):
+    """Recover the evaluated source still owned by a failed append graph."""
+    constants = {}
+    sources = {}
+    output = None
+
+    def inspect(node):
+        nonlocal output
+        if node["type"] == "outputs":
+            output = node["outputs"][0][0]
+        elif node["type"] == "constants":
+            constants.update(node["constants"])
+        elif node["type"] == "primitive":
+            if node["name"] in ("SliceUpdate", "ScatterAxis"):
+                sources[node["outputs"][0][0]] = node["inputs"][0][0]
+            elif node["name"] == "Depends":
+                for result, source in zip(node["outputs"], node["inputs"]):
+                    sources[result[0]] = source[0]
+
+    # The first input stays alive in the failed graph. Access it only on
+    # failure so the usual update can donate its descriptor's backing.
+    mx.export_function(inspect, lambda: buffer)
+    source = output
+    while source in sources:
+        source = sources[source]
+    if source != output:
+        buffer[...] = constants[source]
+
+
+@contextmanager
+def _speculative_writes(guarded):
+    if not guarded:
+        yield None
+        return
+
+    pending, in_place = [], []
+
+    def track(candidate, *, reuse_wrapper=False):
+        pending.append(candidate)
+        if reuse_wrapper:
+            in_place.append(candidate)
+
+    try:
+        yield track
+        # Submit related planes together to share the Metal command buffer.
+        _submit_speculative_write(*pending)
+    except BaseException:
+        for buffer in in_place:
+            _restore_write_input(buffer)
+        raise
+
+
+def _write(x, values, start, axis, step, min_capacity=0, *, track=None):
+    previous = x
     end = start + values.shape[axis]
     needed = max(end, min_capacity)
     if x is None:
@@ -50,14 +182,35 @@ def _write(x, values, start, axis, step, min_capacity=0):
         x = _reserve(x, needed, axis, step)
     index = [slice(None)] * x.ndim
     index[axis] = slice(start, end)
+    if track is not None and x is previous:
+        if values.shape[axis] == x.shape[axis]:
+            # MLX replaces the descriptor outright for a full slice. Keep
+            # the original wrapper because there is no SliceUpdate input.
+            x = mx.array(x)
+        else:
+            _submit_speculative_write(x)
+    if track is not None:
+        track(x, reuse_wrapper=x is previous)
     x[tuple(index)] = values
     return x
 
 
-def _write_rows(buffer, values, starts, row_axis, token_axis, step, min_capacity=0):
+def _short_row_indices(starts, width):
+    if 0 < width <= 8 and min(starts) != max(starts):
+        return mx.array([list(range(start, start + width)) for start in starts], dtype=mx.int32)
+    return None
+
+
+def _write_rows(
+    buffer, values, starts, row_axis, token_axis, step, min_capacity=0, tokens=None,
+    *, track=None,
+):
     """Scatter only the incoming suffix; equal tails use one slice update."""
     if min(starts) == max(starts):
-        return _write(buffer, values, starts[0], token_axis, step, min_capacity)
+        return _write(
+            buffer, values, starts[0], token_axis, step, min_capacity, track=track
+        )
+    previous = buffer
     width = values.shape[token_axis]
     needed = max(max(starts) + width, min_capacity)
     if buffer is None:
@@ -66,16 +219,27 @@ def _write_rows(buffer, values, starts, row_axis, token_axis, step, min_capacity
         buffer = mx.zeros(shape, dtype=values.dtype)
     else:
         buffer = _reserve(buffer, needed, token_axis, step)
-    tokens = mx.array(starts)[:, None] + mx.arange(width)
+    if tokens is None:
+        tokens = _short_row_indices(starts, width)
+    if tokens is None:
+        tokens = mx.array(starts)[:, None] + mx.arange(width)
     if row_axis == -2 and values.ndim == 3:
         tokens = tokens[None]
     elif token_axis == 2:
         tokens = tokens[:, None, :, None]
     elif token_axis == 1:
         tokens = tokens[..., None]
-    # Keep the owning wrapper so the old backing can be donated by MLX.
-    buffer[...] = mx.put_along_axis(buffer, tokens, values, axis=token_axis)
-    return buffer
+    if track is not None and buffer is previous:
+        _submit_speculative_write(buffer)
+    candidate = mx.put_along_axis(buffer, tokens, values, axis=token_axis)
+    if buffer is previous and candidate.shape == buffer.shape:
+        # Whole-array assignment just replaces the descriptor in MLX. The
+        # old descriptor is now held only by ScatterAxis and can be donated.
+        buffer[...] = candidate
+        candidate = buffer
+    if track is not None:
+        track(candidate, reuse_wrapper=candidate is previous)
+    return candidate
 
 
 def _position_rank(x, dimensions, axes=3):
@@ -92,6 +256,18 @@ def _copy_arrays(value):
 
 def _cache_planes(value):
     return tuple(value) if isinstance(value, list) else value
+
+
+def _submit_speculative_write(*arrays):
+    evaluate = mx.async_eval if _metal_available() else mx.eval
+    evaluate(*arrays)
+
+
+def _stage_speculative_suffix(guarded, *arrays):
+    if guarded:
+        # Catch lazy pack and producer errors before they can become a cache
+        # descriptor's dependency. Submit only the new suffix on Metal.
+        _submit_speculative_write(*arrays)
 
 
 class _QSAIndexerCache:
@@ -157,28 +333,41 @@ class _QSAIndexerCache:
                 position_ids = _position_rank(position_ids, 3, previous.shape[0])
             elif previous.ndim == 2 and position_ids.ndim == 3:
                 previous = _position_rank(previous, 3, position_ids.shape[0])
+        guarded = self._speculative_write_guarded
+        if self._index_keys is not None or previous is not None:
+            _stage_speculative_suffix(guarded, keys, position_ids)
         start = self.index_offset
-        self._index_keys = _write(
-            self._index_keys, keys, start, 1, self.step, self._prefill_capacity
-        )
-        self._index_positions = _write(
-            previous, position_ids, start, -1, self.step, self._prefill_capacity
-        )
+        with _speculative_writes(guarded) as track:
+            index_keys = _write(
+                self._index_keys, keys, start, 1, self.step, self._prefill_capacity,
+                track=track,
+            )
+            index_positions = _write(
+                previous, position_ids, start, -1, self.step, self._prefill_capacity,
+                track=track,
+            )
+        self._index_keys, self._index_positions = index_keys, index_positions
         self.index_offset += keys.shape[1]
         return self.index_keys, self.index_position_ids
 
     def encode_index_blocks(self, keys):
         return mx.to_fp8(keys) if self.indexer_kv_dtype == "fp8" else keys
 
-    def append_index_blocks(self, keys, ratio):
+    def append_index_blocks(self, keys, ratio, *, encoded=False):
+        if not encoded:
+            keys = self.encode_index_blocks(keys)
+        guarded = self._speculative_write_guarded
+        if self._index_blocks is not None:
+            _stage_speculative_suffix(guarded, keys)
         if self.index_block_ratio != ratio:
             self.clear_index_blocks()
-        keys = self.encode_index_blocks(keys)
         start = self._index_block_count
-        self._index_blocks = _write(
-            self._index_blocks, keys, start, 2, max(1, self.step // ratio),
-            self._prefill_capacity // ratio,
-        )
+        with _speculative_writes(guarded) as track:
+            index_blocks = _write(
+                self._index_blocks, keys, start, 2, max(1, self.step // ratio),
+                self._prefill_capacity // ratio, track=track,
+            )
+        self._index_blocks = index_blocks
         self._index_block_count += keys.shape[2]
         self.index_block_ratio = ratio
         return self.index_block_keys
@@ -240,16 +429,36 @@ class _QSAIndexerCache:
     def _kv_storage(self):
         return self
 
+    @property
+    def _speculative_write_guarded(self):
+        return bool(getattr(self._kv_storage, "_rollback_guards", ()))
+
+    def evaluation_state(self):
+        """Return owning buffers for submission without making prefix views."""
+        storage = self._kv_storage
+        return (
+            storage.keys,
+            storage.values,
+            self._index_keys,
+            self._index_positions,
+            self._index_blocks,
+        )
+
     def speculative_rollback(self):
         # QSA only writes at or beyond its current row ends. Preserve the
         # cursors and existing array wrappers without pinning their buffers.
         storage = self._kv_storage
+        guards = None
+        if isinstance(storage, _NVFP4Storage):
+            guards = getattr(storage, "_rollback_guards", None)
+            if guards is None:
+                guards = storage._rollback_guards = WeakSet()
         layer_state = self.__dict__.copy()
         storage_state = storage.__dict__.copy() if storage is not self else None
 
         def restore():
-            # Keep the grown append buffers when their layout stayed compatible.
-            # The invalid suffix is invisible and will be overwritten on reuse.
+            # Guarded writes have been submitted or recovered before reaching
+            # here. Keep compatible capacity and hide rejected suffixes.
             for name in ("_index_keys", "_index_positions", "_index_blocks"):
                 old, new = layer_state[name], getattr(self, name)
                 same_layout = name != "_index_blocks" or (
@@ -270,6 +479,10 @@ class _QSAIndexerCache:
                 storage.__dict__.clear()
                 storage.__dict__.update(storage_state)
 
+        if guards is not None:
+            # The verifier and drafter own these callbacks until commit or
+            # abort. A weak guard adds no reference to a cache plane.
+            guards.add(restore)
         return restore
 
     def prefix_cache_snapshot(self):
@@ -568,19 +781,36 @@ class _NVFP4Storage:
     mode = NVFP4_SCHEME
 
     def _append_nvfp4(self, keys, values, start, min_capacity=0):
-        def append(planes, x):
-            packed = self.pack(x)
+        guarded = bool(getattr(self, "_rollback_guards", ()))
+
+        def append(planes, packed, track):
             previous = (None, None) if planes is None else planes
             return tuple(
-                _write(buffer, part, start, 2, self.step, min_capacity)
+                _write(buffer, part, start, 2, self.step, min_capacity, track=track)
                 for buffer, part in zip(previous, packed)
             )
 
-        packed_keys = append(self.keys, keys)
-        packed_values = append(self.values, values)
+        packed_keys, packed_values = self._prepare_packed_append(keys, values)
+        with _speculative_writes(guarded) as track:
+            packed_keys = append(self.keys, packed_keys, track)
+            packed_values = append(self.values, packed_values, track)
         self.keys, self.values = packed_keys, packed_values
         end = start + keys.shape[2]
         return tree_map(lambda x: x[..., :end, :], (packed_keys, packed_values))
+
+    @classmethod
+    def pack_tails(cls, keys, values):
+        # MLX can donate the existing cache backing to its native updates.
+        # The custom kernel emits only the appended tiles, so readers with a
+        # retained cache view keep MLX's normal copy-on-write semantics.
+        packed = _pack_nvfp4_tails(keys, values)
+        return (cls.pack(keys), cls.pack(values)) if packed is None else packed
+
+    def _prepare_packed_append(self, keys, values):
+        packed = self.pack_tails(keys, values)
+        if self.keys is not None:
+            _stage_speculative_suffix(bool(getattr(self, "_rollback_guards", ())), packed)
+        return packed
 
     @staticmethod
     def pack(x):
@@ -687,6 +917,9 @@ class BatchQSAKVCache(_QSAIndexerCache):
     def _kv_storage(self):
         return self.kv_cache
 
+    def evaluation_state(self):
+        return (*super().evaluation_state(), self.offset, self.left_padding)
+
     @property
     def keys(self):
         return self.kv_cache.keys
@@ -739,22 +972,32 @@ class BatchQSAKVCache(_QSAIndexerCache):
     def _pack(self, x):
         return x
 
+    def _pack_pair(self, keys, values):
+        return self._pack(keys), self._pack(values)
+
     def update_and_fetch(self, keys, values):
         width = keys.shape[2]
+        starts = self.row_ends
+        tokens = _short_row_indices(starts, width)
         storage = self.kv_cache
+        guarded = self._speculative_write_guarded
 
-        def append(old, new):
+        def append(old, new, track):
             if isinstance(new, tuple) and old is None:
                 old = (None,) * len(new)
             return tree_map(
                 lambda buffer, part: _write_rows(
-                    buffer, part, self.row_ends, 0, 2, self.step, self._prefill_capacity
+                    buffer, part, starts, 0, 2, self.step, self._prefill_capacity, tokens,
+                    track=track,
                 ),
                 old, new,
             )
 
-        storage.keys = append(storage.keys, self._pack(keys))
-        storage.values = append(storage.values, self._pack(values))
+        packed_keys, packed_values = self._pack_pair(keys, values)
+        with _speculative_writes(guarded) as track:
+            packed_keys = append(storage.keys, packed_keys, track)
+            packed_values = append(storage.values, packed_values, track)
+        storage.keys, storage.values = packed_keys, packed_values
         self._set_ends(end + width for end in self.row_ends)
         return tree_map(lambda x: x[..., :self._idx, :], (self.keys, self.values))
 
@@ -772,14 +1015,21 @@ class BatchQSAKVCache(_QSAIndexerCache):
                 position_ids = _position_rank(position_ids, 3, previous.shape[0])
             elif previous.ndim == 2 and position_ids.ndim == 3:
                 previous = _position_rank(previous, 3, position_ids.shape[0])
-        self._index_keys = _write_rows(
-            self._index_keys, keys, self.index_row_ends, 0, 1, self.step,
-            self._prefill_capacity,
-        )
-        self._index_positions = _write_rows(
-            previous, position_ids, self.index_row_ends, -2, -1, self.step,
-            self._prefill_capacity,
-        )
+        starts = self.index_row_ends
+        tokens = _short_row_indices(starts, keys.shape[1])
+        guarded = self._speculative_write_guarded
+        if self._index_keys is not None or previous is not None:
+            _stage_speculative_suffix(guarded, keys, position_ids, tokens)
+        with _speculative_writes(guarded) as track:
+            index_keys = _write_rows(
+                self._index_keys, keys, starts, 0, 1, self.step, self._prefill_capacity, tokens,
+                track=track,
+            )
+            index_positions = _write_rows(
+                previous, position_ids, starts, -2, -1, self.step, self._prefill_capacity, tokens,
+                track=track,
+            )
+        self._index_keys, self._index_positions = index_keys, index_positions
         self.index_row_ends = tuple(end + keys.shape[1] for end in self.index_row_ends)
         self.index_offset = max(self.index_row_ends, default=0)
         return self.index_keys, self.index_position_ids
@@ -809,20 +1059,27 @@ class BatchQSAKVCache(_QSAIndexerCache):
     def _index_state(self, state):
         _QSAIndexerCache._index_state.fset(self, state)
 
-    def append_index_blocks(self, keys, ratio):
+    def append_index_blocks(self, keys, ratio, *, encoded=False):
         first = self._index_block_count if self.index_block_ratio == ratio else 0
         return self.store_index_blocks(
             keys, ratio, (first,) * self.batch_size,
-            (first + keys.shape[2],) * self.batch_size,
+            (first + keys.shape[2],) * self.batch_size, encoded=encoded,
         )
 
-    def store_index_blocks(self, keys, ratio, starts, counts):
+    def store_index_blocks(self, keys, ratio, starts, counts, *, encoded=False):
         previous = self._index_blocks if self.index_block_ratio == ratio else None
-        self._index_blocks = _write_rows(
-            previous, self.encode_index_blocks(keys),
-            starts, 0, 2, max(1, self.step // ratio),
-            self._prefill_capacity // ratio,
-        )
+        if not encoded:
+            keys = self.encode_index_blocks(keys)
+        tokens = _short_row_indices(starts, keys.shape[2])
+        guarded = self._speculative_write_guarded
+        if previous is not None:
+            _stage_speculative_suffix(guarded, keys, tokens)
+        with _speculative_writes(guarded) as track:
+            index_blocks = _write_rows(
+                previous, keys, starts, 0, 2, max(1, self.step // ratio),
+                self._prefill_capacity // ratio, tokens, track=track,
+            )
+        self._index_blocks = index_blocks
         self.index_block_counts = tuple(counts)
         self._index_block_count = max(counts, default=0)
         self.index_block_ratio = ratio
@@ -1248,6 +1505,9 @@ class BatchQSANVFP4KVCache(BatchQSAQuantizedKVCache):
         self._init_batch(left_padding, indexer_kv_dtype)
 
     _pack = staticmethod(_NVFP4Storage.pack)
+
+    def _pack_pair(self, keys, values):
+        return self.kv_cache._prepare_packed_append(keys, values)
 
     def _layout_kwargs(self):
         return BatchQSAKVCache._layout_kwargs(self)

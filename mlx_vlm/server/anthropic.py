@@ -23,6 +23,7 @@ from ..utils import prepare_inputs
 from .generation import (
     run_with_request_handle,
     GenerationMetrics,
+    GenerationWorkerUnavailable,
     PromptTooLongError,
     _build_metrics_envelope,
     _count_prompt_tokens,
@@ -43,6 +44,7 @@ logger = logging.getLogger("mlx_vlm.server")
 
 _INHERIT_ADAPTER = None
 get_cached_model = None
+_get_generation_resources = None
 _build_gen_args = None
 _read_tenant_id = None
 _preflight_stream_context_budget = None
@@ -53,7 +55,7 @@ _count_thinking_tag_tokens = None
 
 def register_routes(app, deps):
     global _INHERIT_ADAPTER
-    global get_cached_model, _build_gen_args, _read_tenant_id
+    global get_cached_model, _get_generation_resources, _build_gen_args, _read_tenant_id
     global _preflight_stream_context_budget, _as_plain_dict
     global _split_thinking, _count_thinking_tag_tokens
     global generate, stream_generate, apply_chat_template
@@ -61,6 +63,7 @@ def register_routes(app, deps):
 
     _INHERIT_ADAPTER = deps.INHERIT_ADAPTER
     get_cached_model = deps.get_cached_model
+    _get_generation_resources = deps.get_generation_resources
     generate = deps.generate
     stream_generate = deps.stream_generate
     apply_chat_template = deps.apply_chat_template
@@ -547,9 +550,11 @@ async def anthropic_messages_endpoint(http_request: Request):
             if "adapter_path" in request.model_fields_set
             else _INHERIT_ADAPTER
         )
-        model, processor, config = await asyncio.to_thread(
-            get_cached_model, request.model, adapter_path
+        resources = await asyncio.to_thread(
+            _get_generation_resources, get_cached_model, request.model, adapter_path
         )
+        model, processor, config = resources.model, resources.processor, resources.config
+        worker = resources.worker
 
         try:
             processed_messages, images, tools, tool_choice = (
@@ -623,6 +628,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                 images=images if images else None,
                 audio=None,
                 args=gen_args,
+                worker=worker,
             )
 
             async def stream_generator():
@@ -760,8 +766,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                     return full_output
 
                 try:
-                    if runtime.response_generator is not None:
-                        worker = runtime.response_generator
+                    if worker is not None:
                         ctx, token_iter = await run_with_request_handle(
                             http_request, worker,
                             lambda: worker.generate(
@@ -786,8 +791,8 @@ async def anthropic_messages_endpoint(http_request: Request):
                             processor=processor,
                             prompt=formatted_prompt,
                             image=images,
-                            vision_cache=runtime.model_cache.get("vision_cache"),
-                            apc_manager=runtime.apc_manager,
+                            vision_cache=resources.vision_cache,
+                            apc_manager=resources.apc_manager,
                             **gen_args.to_generate_kwargs(),
                         )
 
@@ -1081,9 +1086,7 @@ async def anthropic_messages_endpoint(http_request: Request):
             metrics = GenerationMetrics()
             finish_reason = None
 
-            if runtime.response_generator is not None:
-
-                worker = runtime.response_generator
+            if worker is not None:
 
                 def _blocking_generate():
                     metrics = GenerationMetrics()
@@ -1125,8 +1128,8 @@ async def anthropic_messages_endpoint(http_request: Request):
                     prompt=formatted_prompt,
                     image=images,
                     verbose=logger.isEnabledFor(logging.DEBUG),
-                    vision_cache=runtime.model_cache.get("vision_cache"),
-                    apc_manager=runtime.apc_manager,
+                    vision_cache=resources.vision_cache,
+                    apc_manager=resources.apc_manager,
                     **gen_args.to_generate_kwargs(),
                 )
                 full_text = result.text
@@ -1204,11 +1207,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                 endpoint="/v1/messages",
                 model=request.model,
                 stream=False,
-                backend=(
-                    "continuous_batching"
-                    if runtime.response_generator is not None
-                    else "generate"
-                ),
+                backend="continuous_batching" if worker is not None else "generate",
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 generated_tokens=output_tokens,
@@ -1240,6 +1239,8 @@ async def anthropic_messages_endpoint(http_request: Request):
             mx.clear_cache()
             gc.collect()
             return _anthropic_error_response(400, str(e))
+        except GenerationWorkerUnavailable as e:
+            return _anthropic_error_response(e.status_code, e.detail, "api_error")
         except Exception as e:
             runtime.metrics.record_failure(
                 endpoint="/v1/messages",
@@ -1254,6 +1255,8 @@ async def anthropic_messages_endpoint(http_request: Request):
                 500, f"Generation failed: {e}", "api_error"
             )
 
+    except GenerationWorkerUnavailable as e:
+        return _anthropic_error_response(e.status_code, e.detail, "api_error")
     except Exception as e:
         traceback.print_exc()
         mx.clear_cache()
@@ -1265,9 +1268,10 @@ async def anthropic_count_tokens_endpoint(http_request: Request):
     try:
         body = _normalize_anthropic_system_messages(await http_request.json())
         request = _anthropic_request_with_derived_fields(AnthropicRequest(**body))
-        model, processor, config = await asyncio.to_thread(
-            get_cached_model, request.model
+        resources = await asyncio.to_thread(
+            _get_generation_resources, get_cached_model, request.model
         )
+        processor, config, worker = resources.processor, resources.config, resources.worker
         try:
             processed_messages, images, tools, tool_choice = (
                 _anthropic_messages_to_internal(request)
@@ -1288,9 +1292,9 @@ async def anthropic_count_tokens_endpoint(http_request: Request):
             tools=tools,
             **template_kwargs,
         )
-        if runtime.response_generator is not None:
+        if worker is not None:
             raw_inputs = await asyncio.to_thread(
-                runtime.response_generator._cpu_preprocess,
+                worker._cpu_preprocess,
                 formatted_prompt,
                 images if images else None,
                 None,
@@ -1306,5 +1310,7 @@ async def anthropic_count_tokens_endpoint(http_request: Request):
                 **gen_args.preprocessing_kwargs(),
             )
         return {"input_tokens": _count_prompt_tokens(raw_inputs)}
+    except GenerationWorkerUnavailable as e:
+        return _anthropic_error_response(e.status_code, e.detail, "api_error")
     except Exception as e:
         return _anthropic_error_response(400, str(e))

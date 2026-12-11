@@ -8,6 +8,7 @@ coordinator, adapted to MLX's contiguous runtime cache objects.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
@@ -114,9 +115,10 @@ class APCCoordinator:
     boundary.  The distinction is deliberately private to this class.
     """
 
-    def __init__(self, manager: Any, model: Any):
+    def __init__(self, manager: Any, model: Any, *, bypass_cache: bool = False):
         self.manager = manager
         self.model = model
+        self.bypass_cache = bypass_cache
         self.plan: PrefixCachePlan = build_prefix_cache_plan(model)
 
     def prepare_prefill(
@@ -140,6 +142,23 @@ class APCCoordinator:
             return self.manager.prepare_prefill(reserve)
         return True
 
+    @contextmanager
+    def prefill_admission(self, prompt_lengths, *, prefill_step_size=None, prefix_lengths=None):
+        from .apc import APCAdmissionError
+
+        try:
+            if not self.prepare_prefill(
+                prompt_lengths,
+                prefill_step_size=prefill_step_size,
+                prefix_lengths=prefix_lengths,
+            ):
+                raise APCAdmissionError(
+                    "The request cannot fit the APC prefill memory budget."
+                )
+            yield
+        finally:
+            self.finish_prefill()
+
     def finish_prefill(self) -> None:
         """Release the transient plan after admission is deferred or completed."""
         if self.enabled:
@@ -155,11 +174,11 @@ class APCCoordinator:
 
     @property
     def enabled(self) -> bool:
-        return self.manager is not None and self.plan.restorable
+        return self.manager is not None and (self.bypass_cache or self.plan.restorable)
 
     @property
     def strategy(self) -> Optional[str]:
-        return self.plan.strategy if self.enabled else None
+        return self.plan.strategy if self.enabled and not self.bypass_cache else None
 
     @property
     def is_checkpoint(self) -> bool:
@@ -167,7 +186,7 @@ class APCCoordinator:
 
     @property
     def legacy_mode(self) -> Optional[str]:
-        return self.plan.legacy_mode if self.enabled else None
+        return self.plan.legacy_mode if self.enabled and not self.bypass_cache else None
 
     def fresh_cache(self, kv_quant_config: Optional[dict] = None) -> List[Any]:
         language_model = getattr(self.model, "language_model", self.model)
@@ -198,7 +217,7 @@ class APCCoordinator:
         prefix_has_media: Callable[[int], bool],
         defer_on_pressure: bool = False,
     ) -> Optional[dict]:
-        if not self.enabled:
+        if not self.enabled or self.bypass_cache:
             return None
         from .apc import apc_lookup_plan
 
@@ -238,6 +257,7 @@ class APCCoordinator:
         *,
         extra_hash: int = 0,
         stable_prefix_len: int = 0,
+        prefill_step_size: Optional[int] = None,
     ) -> List[int]:
         """Bounded intermediate states plus the final conversation checkpoint.
 
@@ -263,16 +283,23 @@ class APCCoordinator:
         # Prefer the observed stable prefix over positions inside a changing
         # suffix. The final checkpoint still serves exact prompt extensions.
         stable = self.manager.checkpoint_prefix_length(token_ids, extra_hash=extra_hash)
-        candidates = [stable_prefix_len, stable] + list(
-            range(last, first - 1, -interval)
+        candidates = (
+            [(stable_prefix_len, False), (stable, False)]
+            + [(n, True) for n in range(last, first - 1, -interval)]
         )
-        for boundary in candidates:
+        for boundary, automatic in candidates:
             if boundary < self.manager.exact_cache_min_tokens:
                 continue
             boundary = adjust_prefix_to_text_suffix_boundary(
                 token_ids, boundary, media_token_ids, max_prefix_tokens=final
             )
             if self.manager.exact_cache_min_tokens <= boundary < final:
+                # Auto-aligning the tail can split one chunk and copy its cache twice.
+                if automatic and (
+                    (prefill_step_size and final - boundary < prefill_step_size)
+                    or self.manager.has_exact_cache(token_ids[:boundary], extra_hash=extra_hash)
+                ):
+                    continue
                 lengths.add(boundary)
             if len(lengths) >= budget:
                 break
@@ -422,7 +449,7 @@ class APCCoordinator:
         blocks_in_use: Sequence[Any] = (),
     ) -> bool:
         """Store one completed prefix and release any block leases."""
-        if not self.enabled:
+        if not self.enabled or self.bypass_cache:
             return False
         if self.is_checkpoint:
             try:

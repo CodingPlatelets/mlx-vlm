@@ -646,14 +646,13 @@ def with_transient_context(items, request, *, include_suffix=True):
 async def compact_response_context(
     request,
     items,
-    model,
-    processor,
-    config,
+    resources,
     tenant,
     *,
     build_gen_args,
     apply_chat_template,
     generate,
+    bypass_apc_cache=False,
     automatic=False,
     allow_oversized=False,
     covered=frozenset(),
@@ -661,6 +660,8 @@ async def compact_response_context(
 ):
     """Use the ordinary rendering and inference paths, including their APC pool."""
     validate_items(items)
+    model, processor, config = resources.model, resources.processor, resources.config
+    worker = resources.worker
     limit = _context_limit(config)
     args = build_gen_args(request, processor, tenant_id=tenant)
     tools = (
@@ -708,9 +709,9 @@ async def compact_response_context(
         return prompt, images
 
     async def count_prompt(prompt, images):
-        if runtime.response_generator is not None:
+        if worker is not None:
             raw = await asyncio.to_thread(
-                runtime.response_generator._cpu_preprocess,
+                worker._cpu_preprocess,
                 prompt,
                 images or None,
                 None,
@@ -799,6 +800,7 @@ async def compact_response_context(
         }
     )
     summary_args = build_gen_args(summary_request, processor, tenant_id=tenant)
+    summary_args.bypass_apc_cache = bypass_apc_cache
 
     def render_summary(head):
         return render(
@@ -834,8 +836,8 @@ async def compact_response_context(
         def run():
             nonlocal active_iterator
             metrics = GenerationMetrics()
-            if runtime.response_generator is not None:
-                context, iterator = runtime.response_generator.generate(
+            if worker is not None:
+                context, iterator = worker.generate(
                     prompt=prompt, images=images or None, args=call_args
                 )
                 pieces = []
@@ -865,8 +867,8 @@ async def compact_response_context(
                     processor=processor,
                     prompt=prompt,
                     image=images,
-                    vision_cache=runtime.model_cache.get("vision_cache"),
-                    apc_manager=runtime.apc_manager,
+                    vision_cache=resources.vision_cache,
+                    apc_manager=resources.apc_manager,
                     **call_args.to_generate_kwargs(),
                 )
                 metrics.record_result(result)

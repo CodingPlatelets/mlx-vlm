@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from queue import Empty as QueueEmpty
 from queue import Full as QueueFull
 from queue import Queue
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, RLock, Thread
 from typing import Callable, Generator, List, Optional, Tuple
 from uuid import uuid4
 
@@ -81,6 +81,16 @@ _DRAFT_BLOCK_SIZE_FROM_ENV = object()
 
 class PromptTooLongError(ValueError):
     """Raised when a request exceeds the configured server context budget."""
+
+
+class GenerationWorkerUnavailable(HTTPException):
+    def __init__(self):
+        super().__init__(503, "The generation worker is unavailable.")
+
+
+def _require_active_worker(worker):
+    if getattr(worker, "_stop", False):
+        raise GenerationWorkerUnavailable()
 
 
 def _get_draft_block_size_from_env():
@@ -751,6 +761,7 @@ class GenerationArguments:
     cache_checkpoint_len: int = 0
     emit_prompt_progress: bool = False
     bypass_vision_cache: bool = False
+    bypass_apc_cache: bool = False
     _reuse_preflight_inputs: bool = field(default=False, repr=False)
     _preflight_inputs: Optional[tuple] = field(default=None, init=False, repr=False)
 
@@ -837,6 +848,8 @@ class GenerationArguments:
             kw["logits_processors"] = self.logits_processors
         if self.tenant_id is not None:
             kw["apc_tenant"] = self.tenant_id
+        if self.bypass_apc_cache:
+            kw["bypass_apc_cache"] = True
         kw.update(self.diffusion_kwargs())
         kw.update(self.preprocessing_kwargs())
         return kw
@@ -870,13 +883,15 @@ class GenerationContext:
 class GenerationRequestHandle:
     """Own cancellation from CPU preprocessing through the last GPU token."""
 
-    def __init__(self, cancel_uid, request_id=None, *, cancel_coordinated=None):
+    def __init__(self, cancel_uid, request_id=None, *, cancel_coordinated=None,
+                 admission_changed=None):
         self.rqueue = Queue()
         self.request_id = request_id or uuid4().hex
         self.cancelled = Event()
         self._lock = Lock()
         self._cancel_uid = cancel_uid
         self._cancel_coordinated = cancel_coordinated
+        self._admission_changed = admission_changed
         self._uid = None
 
     def bind(self, uid):
@@ -892,6 +907,9 @@ class GenerationRequestHandle:
                 return
             self.cancelled.set()
             self.rqueue.put(HTTPException(499, "The client disconnected."))
+            if self._admission_changed is not None:
+                with self._admission_changed:
+                    self._admission_changed.notify_all()
             if self._cancel_coordinated is not None:
                 self._cancel_coordinated()
             if self._uid is not None:
@@ -903,6 +921,20 @@ class GenerationRequestHandle:
 
 
 _request_handle = ContextVar("generation_request_handle", default=None)
+_chat_preprocessing = ContextVar("chat_preprocessing", default=None)
+
+
+def _chat_preprocessing_key(worker, prompt, images, audio, videos, options):
+    # Only immutable inline images are interchangeable across separately built
+    # compaction and chat message lists. Paths and URLs can change in between.
+    if audio or videos or not isinstance(prompt, str):
+        return None
+    if images and (
+        not isinstance(images, (list, tuple))
+        or not all(isinstance(i, str) and i.startswith("data:image/") for i in images)
+    ):
+        return None
+    return worker, prompt, tuple(images or ()), options
 
 
 async def run_with_request_handle(http_request, worker, call):
@@ -954,6 +986,7 @@ class QueuedGenerationRequest:
     queued_at: float = field(default_factory=time.perf_counter)
     session: Optional[InferenceSession] = None
     handle: Optional[GenerationRequestHandle] = None
+    enqueued_at: Optional[float] = None
 
 
 @dataclass
@@ -1296,13 +1329,14 @@ class ResponseGenerator:
             0.1, float(os.getenv("MLX_VLM_ADMISSION_TIMEOUT", "60"))
         )
         self._request_lock = Lock()
+        self._admission_changed = Condition(self._request_lock)
         self._live_requests = {}
         self._stop = False
         self._ready = Event()
         self._load_error: Optional[Exception] = None
         self._cancelled: set = set()
         self._cancel_lock = Lock()
-        self._tokenizer_lock = Lock()
+        self._tokenizer_lock = RLock()
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -1315,7 +1349,11 @@ class ResponseGenerator:
         )
 
     def stop_and_join(self, timeout: float = 10.0):
-        self._stop = True
+        admission_changed = getattr(self, "_admission_changed", None)
+        with admission_changed if admission_changed is not None else nullcontext():
+            self._stop = True
+            if admission_changed is not None:
+                admission_changed.notify_all()
         try:
             self.requests.put_nowait(None)
         except QueueFull:
@@ -1332,7 +1370,10 @@ class ResponseGenerator:
             raise RuntimeError("Timed out waiting for generation thread to load model.")
         if self._load_error is not None:
             raise self._load_error
-        return self.model, self.processor, self.config
+        tokenizer_lock = getattr(self, "_tokenizer_lock", None)
+        with tokenizer_lock if tokenizer_lock is not None else nullcontext():
+            _require_active_worker(self)
+            return self.model, self.processor, self.config
 
     def _cancel(self, uid):
         with self._cancel_lock:
@@ -1456,7 +1497,8 @@ class ResponseGenerator:
                     [scope.request_id]
                 )
         return GenerationRequestHandle(
-            self._cancel, request_id, cancel_coordinated=cancel_coordinated
+            self._cancel, request_id, cancel_coordinated=cancel_coordinated,
+            admission_changed=getattr(self, "_admission_changed", None),
         )
 
     def _forget_request(self, handle):
@@ -1469,14 +1511,18 @@ class ResponseGenerator:
         handle = request.handle
         deadline = time.monotonic() + getattr(self, "admission_timeout", 60.0)
         request_lock = getattr(self, "_request_lock", None)
+        admission_changed = getattr(self, "_admission_changed", None)
         thread = getattr(self, "_thread", None)
         enqueue = getattr(self.requests, "put_nowait", None) or self.requests.put
         while True:
             handle.check()
             with request_lock if request_lock is not None else nullcontext():
-                if getattr(self, "_stop", False) or (thread is not None and not thread.is_alive()):
-                    raise HTTPException(503, "The generation worker is unavailable.")
+                handle.check()
+                _require_active_worker(self)
+                if thread is not None and not thread.is_alive():
+                    raise GenerationWorkerUnavailable()
                 try:
+                    request.enqueued_at = time.perf_counter()
                     enqueue(request)
                 except QueueFull:
                     pass
@@ -1484,6 +1530,12 @@ class ResponseGenerator:
                     if request_lock is not None:
                         self._live_requests[handle] = request.session
                     break
+                if admission_changed is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise HTTPException(503, "The generation request queue is full.")
+                    admission_changed.wait(remaining)
+                    continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise HTTPException(503, "The generation request queue is full.")
@@ -1500,6 +1552,9 @@ class ResponseGenerator:
         request_lock = getattr(self, "_request_lock", None)
         with request_lock if request_lock is not None else nullcontext():
             self._stop = True
+            admission_changed = getattr(self, "_admission_changed", None)
+            if admission_changed is not None:
+                admission_changed.notify_all()
             live, self._live_requests = getattr(self, "_live_requests", {}), {}
             dequeue = getattr(getattr(self, "requests", None), "get_nowait", None)
             while dequeue is not None:
@@ -1534,17 +1589,7 @@ class ResponseGenerator:
         handle.check()
         self.wait_until_ready()
         handle.check()
-        if self._stop:
-            raise HTTPException(503, "The generation worker is unavailable.")
         args = args or GenerationArguments(max_tokens=get_server_max_tokens())
-        if (
-            session is not None
-            and is_diffusion_model(self.model)
-            and not callable(
-                getattr(self.model.language_model, "generate_blocks", None)
-            )
-        ):
-            raise ValueError("This diffusion model does not expose resumable blocks.")
         rqueue = handle.rqueue
         request_started_at = time.perf_counter()
 
@@ -1558,6 +1603,14 @@ class ResponseGenerator:
         reuse_preflight = preflight is not None and preflight[0] == key
         with tokenizer_lock if tokenizer_lock is not None else nullcontext():
             handle.check()
+            _require_active_worker(self)
+            model, processor = self.model, self.processor
+            if (
+                session is not None
+                and is_diffusion_model(model)
+                and not callable(getattr(model.language_model, "generate_blocks", None))
+            ):
+                raise ValueError("This diffusion model does not expose resumable blocks.")
             raw_inputs = (
                 preflight[1]
                 if reuse_preflight
@@ -1566,7 +1619,11 @@ class ResponseGenerator:
                 )
             )
             args.cache_checkpoint_len = 0
-            if args.cache_prefix and not (images or audio or videos):
+            if (
+                args.cache_prefix
+                and not args.bypass_apc_cache
+                and not (images or audio or videos)
+            ):
                 prefix_inputs = self._preprocess_request(args.cache_prefix)
                 full_ids = raw_inputs["input_ids"].reshape(-1).tolist()
                 prefix_ids = prefix_inputs["input_ids"].reshape(-1).tolist()
@@ -1586,24 +1643,30 @@ class ResponseGenerator:
             mx.async_eval(raw_inputs)
 
         apc_semantic_hash = None
-        if getattr(self, "apc_mode", None) is not None:
+        if not args.bypass_apc_cache and getattr(self, "apc_mode", None) is not None:
             pixel_values = raw_inputs.get("pixel_values")
             image_hash = 0
+            digest = raw_inputs.get("_apc_image_digest")
             if pixel_values is not None:
-                image_hash = _apc.hash_image_payload(pixel_values=pixel_values)
+                image_hash = _apc.hash_image_payload(
+                    pixel_values=pixel_values, processed_digest=digest
+                )
             elif images is not None:
                 image_hash = _apc.hash_image_payload(image_ref=images)
             apc_semantic_hash = _apc.semantic_extra_hash(
                 tenant=getattr(args, "tenant_id", None),
                 image_hash=image_hash,
                 media={
+                    "image_grid_thw": (
+                        raw_inputs.get("image_grid_thw") if digest is None else None
+                    ),
                     "audio": raw_inputs.get("input_features"),
                     "video": raw_inputs.get("pixel_values_videos"),
                     "second_per_grid_ts": _apc.video_timing_key(raw_inputs),
                     "qsa_cache": getattr(self, "_qsa_cache_identity", None),
                 },
-                model=getattr(self.model, "language_model", self.model),
-                processor=self.processor,
+                model=getattr(model, "language_model", model),
+                processor=processor,
             )
 
         request_id = handle.request_id
@@ -1641,6 +1704,11 @@ class ResponseGenerator:
             len(audio or []),
             len(videos or []),
         )
+        logger.debug(
+            "Generation prepared: request=%s elapsed_ms=%.2f preflight_reused=%s",
+            request_id, (time.perf_counter() - request_started_at) * 1000,
+            reuse_preflight,
+        )
         ctx = self._admit(queued_request)
         if isinstance(ctx, Exception):
             raise ctx
@@ -1659,23 +1727,53 @@ class ResponseGenerator:
         self, prompt, images=None, audio=None, videos=None, **preprocessing_kwargs
     ) -> dict:
         """Tokenize and preprocess media on the request thread."""
-        add_special_tokens = (
-            getattr(self.processor, "chat_template", None) is None
-            if self.model.config.model_type
-            in ["gemma3", "gemma3n", "gemma4", "gemma4_unified"]
-            else True
+        tokenizer_lock = getattr(self, "_tokenizer_lock", None)
+        with tokenizer_lock if tokenizer_lock is not None else nullcontext():
+            _require_active_worker(self)
+            model, processor = self.model, self.processor
+            if model is None or processor is None:
+                raise GenerationWorkerUnavailable()
+            add_special_tokens = (
+                getattr(processor, "chat_template", None) is None
+                if model.config.model_type in ("gemma3", "gemma3n", "gemma4", "gemma4_unified")
+                else True
+            )
+            image_token_index = getattr(model.config, "image_token_index", None)
+            chat_preprocessing = _chat_preprocessing.get()
+            chat_key = (
+                _chat_preprocessing_key(self, prompt, images, audio, videos, preprocessing_kwargs)
+                if chat_preprocessing is not None else None
+            )
+            if chat_key is not None and chat_preprocessing.get("key") == chat_key:
+                return chat_preprocessing["inputs"]
+            raw_inputs = prepare_inputs(
+                processor,
+                images=images,
+                audio=audio,
+                videos=videos,
+                prompts=prompt,
+                image_token_index=image_token_index,
+                add_special_tokens=add_special_tokens,
+                _return_image_digest=True,
+                **preprocessing_kwargs,
+            )
+        if chat_key is not None:
+            mx.async_eval(raw_inputs)
+            chat_preprocessing.update(key=chat_key, inputs=raw_inputs)
+        return raw_inputs
+
+    def _adopt_chat_preprocessing(self, prepared, prompt, images, audio, videos, args):
+        if not prepared:
+            return False
+        options = args.preprocessing_kwargs()
+        key = _chat_preprocessing_key(self, prompt, images, audio, videos, options)
+        if key is None or prepared.get("key") != key:
+            return False
+        args._preflight_inputs = (
+            (self, prompt, id(images), id(audio), id(videos), options),
+            prepared["inputs"],
         )
-        image_token_index = getattr(self.model.config, "image_token_index", None)
-        return prepare_inputs(
-            self.processor,
-            images=images,
-            audio=audio,
-            videos=videos,
-            prompts=prompt,
-            image_token_index=image_token_index,
-            add_special_tokens=add_special_tokens,
-            **preprocessing_kwargs,
-        )
+        return True
 
     def _preprocess_request(
         self, prompt, images=None, audio=None, videos=None, **preprocessing_kwargs
@@ -1709,6 +1807,9 @@ class ResponseGenerator:
             len(request.audio or []),
             len(request.videos or []),
         )
+        if (enqueued_at := getattr(request, "enqueued_at", None)) is not None:
+            logger.debug("Generation dequeued: request=%s wait_ms=%.2f", request_id,
+                         (now - enqueued_at) * 1000)
         return {
             "request_id": request_id,
             "queued_at": request.queued_at,
@@ -2066,7 +2167,7 @@ class ResponseGenerator:
         data_kwargs = {
             k: v
             for k, v in raw_inputs.items()
-            if k not in ["input_ids", "pixel_values", "attention_mask"]
+            if k not in ("input_ids", "pixel_values", "attention_mask", "_apc_image_digest")
         }
         # Pass vision cache for image feature caching
         request_vision_cache = None
@@ -2079,7 +2180,11 @@ class ResponseGenerator:
         ):
             request_vision_cache = _RequestVisionCache(self.vision_cache)
             data_kwargs["vision_cache"] = request_vision_cache
-            data_kwargs["_image_key"] = processed_image_key(pixel_values, **data_kwargs)
+            digest = raw_inputs.get("_apc_image_digest")
+            data_kwargs["_image_key"] = (
+                f"encoded:{digest}" if digest is not None
+                else processed_image_key(pixel_values, **data_kwargs)
+            )
 
         # Always call get_input_embeddings — BatchGenerator requires inputs_embeds
         if prefix_len:
@@ -2114,48 +2219,47 @@ class ResponseGenerator:
         *,
         active: bool,
         capacity: Optional[int] = None,
-        idle_timeout: float = 0.1,
+        idle_timeout: Optional[float] = 0.1,
         coalesce_s: float = 0.0,
     ):
-        """Collect the first queued request, then drain immediately available peers.
+        """Collect queued requests, optionally waiting briefly for speculative text peers.
 
         When ``capacity`` is set, admit at most ``capacity`` new requests and leave
         the rest queued (backpressure), so the running batch never exceeds
         ``--max-num-seqs`` concurrent sequences.
         """
         pending = []
-        should_stop = False
+        admission_changed = getattr(self, "_admission_changed", None)
+        coalesce_deadline = None
 
-        def append_item(item):
-            nonlocal should_stop
-            if item is None:
-                if self._stop and not pending:
-                    should_stop = True
-                return
-            pending.append(item)
-
-        def _has_room():
-            return capacity is None or len(pending) < capacity
-
-        try:
-            if active:
-                if _has_room():
-                    append_item(self.requests.get_nowait())
-            else:
-                append_item(self.requests.get(timeout=idle_timeout))
-        except QueueEmpty:
-            pass
-
-        if pending and coalesce_s > 0:
-            time.sleep(coalesce_s)
-
-        while not should_stop and _has_room():
+        while capacity is None or len(pending) < capacity:
             try:
-                append_item(self.requests.get_nowait())
+                if self._stop or active or (pending and coalesce_deadline is None):
+                    item = self.requests.get_nowait()
+                elif coalesce_deadline is None:
+                    item = self.requests.get(timeout=idle_timeout)
+                else:
+                    item = self.requests.get(
+                        timeout=max(0, coalesce_deadline - time.monotonic())
+                    )
             except QueueEmpty:
                 break
+            with admission_changed if admission_changed is not None else nullcontext():
+                if item is None:
+                    # A live decode row can outlast the sentinel. Its next
+                    # idle poll must still see the same stop request.
+                    self._stop = True
+                if admission_changed is not None:
+                    admission_changed.notify_all()
+            if item is None:
+                break
+            pending.append(item)
+            if item.images or item.audio or item.videos:
+                coalesce_deadline = None
+            elif len(pending) == 1 and coalesce_s > 0 and not self._stop:
+                coalesce_deadline = time.monotonic() + coalesce_s
 
-        return pending, should_stop
+        return pending, self._stop and not pending and self.requests.empty()
 
     def _run(self):
         try:
@@ -2179,7 +2283,9 @@ class ResponseGenerator:
             finally:
                 # The worker can finish after an unload timeout. Release its
                 # model owners before clearing Metal's allocator cache.
-                self.model = self.processor = self.tokenizer = self.draft_model = None
+                tokenizer_lock = getattr(self, "_tokenizer_lock", None)
+                with tokenizer_lock if tokenizer_lock is not None else nullcontext():
+                    self.model = self.processor = self.tokenizer = self.draft_model = None
                 self.apc_manager = None
                 clear_mlx_streams()
                 mx.clear_cache()
@@ -2187,7 +2293,6 @@ class ResponseGenerator:
     def _start_batch_request(
         self, request, batch_gen, active, generation_stream, *, vision_yield=None
     ):
-        rqueue = request.rqueue
         handle = getattr(request, "handle", None)
         coordinated = getattr(self, "distributed_schedule", None) is not None
 
@@ -2199,10 +2304,9 @@ class ResponseGenerator:
         if cancelled():
             self._forget_request(handle)
             return batch_gen
-        raw_inputs = request.raw_inputs
         prompt_tokens = request.prompt_tokens
         args = request.args
-        images = request.images
+        bypass_apc = getattr(args, "bypass_apc_cache", False)
         log_state = self._log_prefill_started(request, backend="continuous_batching")
         if batch_gen is None:
             batch_gen = BatchGenerator(
@@ -2224,6 +2328,7 @@ class ResponseGenerator:
                 stream=generation_stream,
                 manage_wired_limit=False,
                 apc_manager=self.apc_manager,
+                bypass_apc_cache=bypass_apc,
                 draft_model=None if requires_target_decoding(args) else self.draft_model,
                 draft_kind=self.draft_kind,
                 draft_block_size=self._effective_draft_block_size(),
@@ -2233,15 +2338,43 @@ class ResponseGenerator:
 
         coordinator = getattr(batch_gen, "apc", None)
         batch_gen.peer_decoding = getattr(self, "_peer_decoding", False)
-        if coordinator is not None:
-            chunk_size = getattr(batch_gen, "_prefill_chunk_size", None)
-            coordinator.prepare_prefill(
-                prompt_tokens,
-                prefill_step_size=chunk_size(1) if chunk_size else self._effective_prefill_step_size(),
+        # This reservation protects embedding. BatchGenerator admits the
+        # actual prompt cohort separately once its embeddings are queued.
+        with ExitStack() as admission:
+            finish_prefill = getattr(coordinator, "finish_prefill", None)
+            if finish_prefill is not None:
+                admission.callback(finish_prefill)
+            if coordinator is not None:
+                chunk_size = getattr(batch_gen, "_prefill_chunk_size", None)
+                if coordinator.prepare_prefill(
+                    prompt_tokens,
+                    prefill_step_size=(
+                        chunk_size(1) if chunk_size else self._effective_prefill_step_size()
+                    ),
+                ) is False:
+                    raise _apc.APCAdmissionError(
+                        "Insufficient memory to prepare this request's prefill embeddings."
+                    )
+            if cancelled():
+                self._forget_request(handle)
+                return batch_gen
+            return self._start_admitted_batch_request(
+                request, batch_gen, active, log_state,
+                cancelled=cancelled, coordinated=coordinated, vision_yield=vision_yield,
             )
-        if cancelled():
-            self._forget_request(handle)
-            return batch_gen
+
+    def _start_admitted_batch_request(
+        self, request, batch_gen, active, log_state, *, cancelled, coordinated, vision_yield
+    ):
+        rqueue = request.rqueue
+        handle = getattr(request, "handle", None)
+        raw_inputs = request.raw_inputs
+        prompt_tokens = request.prompt_tokens
+        args = request.args
+        bypass_apc = getattr(args, "bypass_apc_cache", False)
+        semantic_hash = None if bypass_apc else request.apc_semantic_hash
+        images = request.images
+        coordinator = getattr(batch_gen, "apc", None)
 
         # Exact APC owns the complete media-token state and carries no leases
         # on individual KV blocks. Resolve it before any vision forward.
@@ -2250,7 +2383,7 @@ class ResponseGenerator:
             coordinator is not None
             and getattr(coordinator, "is_checkpoint", False)
             and raw_inputs.get("input_ids") is not None
-            and request.apc_semantic_hash is not None
+            and semantic_hash is not None
             and callable(getattr(self.model, "get_cached_prefix_embeddings", None))
             and (
                 raw_inputs.get("pixel_values") is not None
@@ -2261,18 +2394,10 @@ class ResponseGenerator:
             pick = batch_gen._apc_pick_for(
                 (
                     None, ids, args.max_tokens,
-                    {"_apc_semantic_hash": request.apc_semantic_hash}, None, None,
+                    {"_apc_semantic_hash": semantic_hash}, None, None,
                 ),
                 defer_on_pressure=True,
             )
-        if pick is not None and (
-            pick.get("matched_blocks")
-            or pick.get("warm_cache") is None
-            or not batch_gen._apc_prefix_has_media_tokens(ids, pick["prefix_len"])
-        ):
-            batch_gen._release_prefill_pick(pick)
-            pick = None
-
         prefill_timings = {"vision_cache_hits": 0}
 
         def embed(prefix_len=0, *, yield_decode=False):
@@ -2287,90 +2412,122 @@ class ResponseGenerator:
 
                 options["vision_yield"] = on_vision_chunk
             prefill_timings.setdefault("prefill_gpu_started_unix_s", time.time())
+            if "prefill_started_at" in log_state:
+                logger.debug(
+                    "Generation embedding: request=%s admission_ms=%.2f",
+                    log_state["request_id"],
+                    (time.perf_counter() - log_state["prefill_started_at"]) * 1000,
+                )
             input_ids, gen_kwargs = self._gpu_embed(
-                raw_inputs, images, apc_semantic_hash=request.apc_semantic_hash,
+                raw_inputs, images, apc_semantic_hash=semantic_hash,
                 **options,
             )
             prefill_timings["vision_cache_hits"] += gen_kwargs.pop("_vision_cache_hits", 0)
             return input_ids, gen_kwargs
 
         ple_prefetch = None
-        if pick is None:
-            start_prefetch = getattr(batch_gen, "_start_vision_ple_prefetch", None)
-            if callable(start_prefetch) and (
-                raw_inputs.get("pixel_values") is not None
-                or raw_inputs.get("pixel_values_videos") is not None
+
+        def release_unqueued():
+            if ple_prefetch is not None:
+                ple_prefetch.close()
+            if pick is not None:
+                batch_gen._release_prefill_pick(pick)
+
+        with ExitStack() as enqueue:
+            enqueue.callback(release_unqueued)
+            if pick is not None and (
+                pick.get("matched_blocks")
+                or pick.get("warm_cache") is None
+                or not batch_gen._apc_prefix_has_media_tokens(ids, pick["prefix_len"])
             ):
-                ids, ple_prefetch = start_prefetch(raw_inputs.get("input_ids"), ids)
-            try:
+                unused, pick = pick, None
+                batch_gen._release_prefill_pick(unused)
+            if cancelled():
+                self._forget_request(handle)
+                return batch_gen
+            if pick is None:
+                start_prefetch = getattr(batch_gen, "_start_vision_ple_prefetch", None)
+                if callable(start_prefetch) and (
+                    raw_inputs.get("pixel_values") is not None
+                    or raw_inputs.get("pixel_values_videos") is not None
+                ):
+                    ids, ple_prefetch = start_prefetch(raw_inputs.get("input_ids"), ids)
+                    if cancelled():
+                        self._forget_request(handle)
+                        return batch_gen
                 input_ids, gen_kwargs = embed(yield_decode=True)
                 if ple_prefetch is not None:
                     embeds = gen_kwargs.get("inputs_embeds")
                     if input_ids is not raw_inputs.get("input_ids") or embeds is None:
-                        ple_prefetch.close()
-                        ple_prefetch = None
+                        unused, ple_prefetch = ple_prefetch, None
+                        unused.close()
                     else:
                         mx.async_eval(embeds)
-            except BaseException:
-                if ple_prefetch is not None:
-                    ple_prefetch.close()
-                raise
-        else:
-            try:
-                input_ids, gen_kwargs = embed(pick["prefix_len"])
-            except (ValueError, TypeError):
-                batch_gen._release_prefill_pick(pick)
-                input_ids, gen_kwargs = embed(yield_decode=True)
             else:
-                gen_kwargs["_apc_preembed_pick"] = pick
-                gen_kwargs["_apc_embedding_start"] = pick["prefix_len"]
-                gen_kwargs["_apc_reembed"] = embed
-        has_embeds = bool(gen_kwargs.get("inputs_embeds") is not None)
-        if args.cache_checkpoint_len:
-            gen_kwargs["_apc_checkpoint_len"] = args.cache_checkpoint_len
-        # Preserve tenant isolation for manually queued requests
-        # that predate server-side semantic hash computation.
-        if request.apc_semantic_hash is None and getattr(args, "tenant_id", None):
-            gen_kwargs["_apc_tenant"] = args.tenant_id
+                try:
+                    input_ids, gen_kwargs = embed(pick["prefix_len"])
+                except (ValueError, TypeError):
+                    unused, pick = pick, None
+                    batch_gen._release_prefill_pick(unused)
+                    input_ids, gen_kwargs = embed(yield_decode=True)
+                else:
+                    gen_kwargs["_apc_preembed_pick"] = pick
+                    gen_kwargs["_apc_embedding_start"] = pick["prefix_len"]
+                    gen_kwargs["_apc_reembed"] = embed
+            if cancelled():
+                self._forget_request(handle)
+                return batch_gen
 
-        try:
-            thinking_budget_criteria = request.thinking_budget_criteria
-            # Cancellation IDs must be unique across compatible batch groups.
-            batch_gen.uid_count = getattr(self, "_next_request_uid", 0)
-            if ids is None or input_ids is not raw_inputs.get("input_ids"):
-                ids = input_ids.squeeze(0).tolist()
-            (uid,) = batch_gen.insert(
-                [ids],
-                max_tokens=args.max_tokens,
-                prompt_kwargs=[gen_kwargs],
-                logits_processors=[self._make_logits_processors(args, input_ids)],
-                thinking_budget_criteria=[thinking_budget_criteria],
-                resumable=request.session is not None,
-            )
-            self._next_request_uid = batch_gen.uid_count
-        except Exception as e:
+            has_embeds = bool(gen_kwargs.get("inputs_embeds") is not None)
+            if not bypass_apc and args.cache_checkpoint_len:
+                gen_kwargs["_apc_checkpoint_len"] = args.cache_checkpoint_len
+            # Preserve tenant isolation for manually queued requests
+            # that predate server-side semantic hash computation.
+            if (
+                not bypass_apc and request.apc_semantic_hash is None
+                and getattr(args, "tenant_id", None)
+            ):
+                gen_kwargs["_apc_tenant"] = args.tenant_id
+
+            try:
+                thinking_budget_criteria = request.thinking_budget_criteria
+                streamer = _ServerTokenStreamer(
+                    self.tokenizer, make_streaming_detokenizer(self.processor)
+                )
+                # Cancellation IDs must be unique across compatible batch groups.
+                batch_gen.uid_count = getattr(self, "_next_request_uid", 0)
+                if ids is None or input_ids is not raw_inputs.get("input_ids"):
+                    ids = input_ids.squeeze(0).tolist()
+                (uid,) = batch_gen.insert(
+                    [ids],
+                    max_tokens=args.max_tokens,
+                    prompt_kwargs=[gen_kwargs],
+                    logits_processors=[self._make_logits_processors(args, input_ids)],
+                    thinking_budget_criteria=[thinking_budget_criteria],
+                    resumable=request.session is not None,
+                )
+                self._next_request_uid = batch_gen.uid_count
+            except Exception as e:
+                scheduler = getattr(self, "distributed_schedule", None)
+                if scheduler is not None:
+                    scheduler.fail(e)
+                rqueue.put(e)
+                self._forget_request(handle)
+                return batch_gen
+
             if ple_prefetch is not None:
-                ple_prefetch.close()
-            scheduler = getattr(self, "distributed_schedule", None)
-            if scheduler is not None:
-                scheduler.fail(e)
-            rqueue.put(e)
-            self._forget_request(handle)
-            return batch_gen
-
-        if ple_prefetch is not None:
-            batch_gen._queued_ple_prefetch[uid] = ple_prefetch
-        if handle is not None and not handle.bind(uid) and not coordinated:
-            batch_gen.remove(uid)
-            self._forget_request(handle)
-            return batch_gen
+                batch_gen._queued_ple_prefetch[uid] = ple_prefetch
+                ple_prefetch = None
+            if handle is not None and not handle.bind(uid) and not coordinated:
+                batch_gen.remove(uid)
+                self._forget_request(handle)
+                return batch_gen
+            # The queued request now owns the prefix pick and any PLE lookup.
+            enqueue.pop_all()
         rqueue.put(GenerationContext(uid=uid, prompt_tokens=prompt_tokens))
         active[uid] = {
             "rqueue": request.session or rqueue,
-            "streamer": _ServerTokenStreamer(
-                self.tokenizer,
-                make_streaming_detokenizer(self.processor),
-            ),
+            "streamer": streamer,
             "gen_kwargs": gen_kwargs if has_embeds else None,
             "prompt_tps": None,
             "cached_tokens": 0,
@@ -2397,7 +2554,9 @@ class ResponseGenerator:
                 "logprobs",
             )
         )
-        key += (requires_target_decoding(args),)
+        # Requests in a batch share prefix-cache policy. Both policies use
+        # the same APC manager for memory admission.
+        key += (requires_target_decoding(args), getattr(args, "bypass_apc_cache", False))
         # DFlash and MTP own extractable per-row state. Other speculative iterators
         # still require a dedicated group to retain their generator closure.
         if (
@@ -2626,6 +2785,7 @@ class ResponseGenerator:
             if scheduler is None:
                 new_items, should_stop = self._collect_pending_requests(
                     active=bool(running), capacity=capacity,
+                    idle_timeout=0.1 if suspended else None,
                     coalesce_s=(
                         get_speculative_batch_coalesce_s()
                         if not running and self.draft_model is not None
@@ -2836,9 +2996,14 @@ class ResponseGenerator:
         if args.logits_processors is not None:
             stream_kwargs["logits_processors"] = args.logits_processors
         stream_kwargs.update(args.diffusion_kwargs())
-        if self.apc_manager is not None and self.apc_mode is not None:
+        if self.apc_manager is not None and (
+            self.apc_mode is not None or args.bypass_apc_cache
+        ):
             stream_kwargs["_apc_manager"] = self.apc_manager
-            stream_kwargs["_apc_semantic_hash"] = int(apc_semantic_hash or 0)
+            if args.bypass_apc_cache:
+                stream_kwargs["_apc_bypass_cache"] = True
+            elif apc_semantic_hash is not None:
+                stream_kwargs["_apc_semantic_hash"] = int(apc_semantic_hash)
 
         emitter = _DiffusionBlockEmitter()
         prefill_logged = False
@@ -3024,13 +3189,20 @@ class ResponseGenerator:
         videos: Optional[List] = None,
     ):
         """Validate request size before opening a streaming response."""
+        _require_active_worker(self)
         if get_configured_context_limit() is None:
             return
         self.wait_until_ready()
         args = args or GenerationArguments(max_tokens=get_server_max_tokens())
         tokenizer_lock = getattr(self, "_tokenizer_lock", None)
         preprocessing_kwargs = args.preprocessing_kwargs()
+        key = (self, prompt, id(images), id(audio), id(videos), preprocessing_kwargs)
+        preflight = args._preflight_inputs
         with tokenizer_lock if tokenizer_lock is not None else nullcontext():
+            _require_active_worker(self)
+            if preflight is not None and preflight[0] == key:
+                _check_configured_context_budget(_count_prompt_tokens(preflight[1]), args.max_tokens)
+                return
             raw_inputs = self._preprocess_request(
                 prompt, images, audio, videos, **preprocessing_kwargs
             )
@@ -3039,5 +3211,4 @@ class ResponseGenerator:
         )
         if args._reuse_preflight_inputs:
             mx.async_eval(raw_inputs)
-            key = (self, prompt, id(images), id(audio), id(videos), preprocessing_kwargs)
             args._preflight_inputs = (key, raw_inputs)

@@ -229,6 +229,8 @@ def generate_step(
     prompt_cache_checkpoint: Optional[Callable[[int, List[Any]], None]] = None,
     prompt_cache_checkpoint_len: Optional[int] = None,
     prompt_cache_checkpoint_lengths: Optional[List[int]] = None,
+    apc_prefill: Optional["_apc.APCCoordinator"] = None,
+    apc_prefill_prefix_len: int = 0,
     seed: Optional[int] = None,
     verbose: bool = False,
     stop_check=None,
@@ -469,7 +471,18 @@ def generate_step(
 
             return y, logprobs.squeeze(0) if logprobs.shape[0] == 1 else logprobs
 
-    with mx.stream(generation_stream):
+    prompt_len = apc_prefill_prefix_len + input_ids.shape[-1]
+    admitted_step_size = prefill_step_size
+    prefill_admission = (
+        apc_prefill.prefill_admission(
+            [prompt_len],
+            prefill_step_size=admitted_step_size,
+            prefix_lengths=[apc_prefill_prefix_len],
+        )
+        if apc_prefill is not None
+        else contextlib.nullcontext()
+    )
+    with mx.stream(generation_stream), prefill_admission:
         # APC may supply position metadata computed from the complete prompt
         # before trimming to an uncached suffix. Embedding helpers see only the
         # suffix and may return local positions, so explicit caller metadata
@@ -515,6 +528,23 @@ def generate_step(
             prefill_kwargs=policy_kwargs,
         ):
             prefill_step_size = None
+        # Embeddings can disable chunking (for example, bidirectional vision)
+        # or expand the sequence. Recheck before any K/V prefill writes.
+        effective_prompt_len = max(
+            prompt_len, apc_prefill_prefix_len + inputs_embeds.shape[1]
+        )
+        if apc_prefill is not None and (
+            prefill_step_size != admitted_step_size
+            or effective_prompt_len != prompt_len
+        ):
+            if not apc_prefill.prepare_prefill(
+                [effective_prompt_len],
+                prefill_step_size=prefill_step_size,
+                prefix_lengths=[apc_prefill_prefix_len],
+            ):
+                raise _apc.APCAdmissionError(
+                    "The request cannot fit the APC prefill memory budget."
+                )
         checkpoint_lengths = set(prompt_cache_checkpoint_lengths or [])
         if prompt_cache_checkpoint_len is not None:
             checkpoint_lengths.add(int(prompt_cache_checkpoint_len))
@@ -566,6 +596,10 @@ def generate_step(
                         quantize_cache_fn(prompt_cache)
                     mx.eval([c.state for c in prompt_cache])
                     processed_tokens += n_to_process
+                    if apc_prefill is not None:
+                        apc_prefill.observe_cache(
+                            prompt_cache, apc_prefill_prefix_len + processed_tokens
+                        )
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
                         prompt_cache_checkpoint(processed_tokens, prompt_cache)
                         checkpoint_lengths.pop(0)
@@ -579,8 +613,9 @@ def generate_step(
         if padding_mask is not None:
             kwargs["mask"] = padding_mask
         y, logprobs = _step(input_ids, inputs_embeds=inputs_embeds)
-
-    mx.async_eval(y, logprobs)
+        mx.async_eval(y, logprobs)
+        if apc_prefill is not None:
+            apc_prefill.observe_cache(prompt_cache, effective_prompt_len)
 
     # Speculative decoding
     if draft_model is not None:
@@ -2873,6 +2908,13 @@ class PromptProcessingBatch:
         if rope_deltas is not None:
             eval_targets.append(rope_deltas)
         mx.eval(*eval_targets)
+        coordinator = getattr(self, "_apc_coordinator", None)
+        if getattr(coordinator, "bypass_cache", False) and not self._processed_prompt_columns:
+            coordinator.observe_cache(
+                self.prompt_cache,
+                max(self._prompt_tokens_per_row),
+                batch_size=len(self.uids),
+            )
         self._prefill_finished_unix_s = time.time()
 
         # APC: harvest the post-prefill K/V into hashed blocks. Done after the
@@ -3027,6 +3069,7 @@ class BatchGenerator:
         ] = None,
         stream=None,
         apc_manager: Optional["_apc.APCManager"] = None,
+        bypass_apc_cache: bool = False,
         draft_model: Optional[nn.Module] = None,
         draft_kind: Optional[str] = None,
         draft_block_size: Optional[int] = None,
@@ -3078,8 +3121,10 @@ class BatchGenerator:
         self.draft_kind = draft_kind
         self.draft_block_size = draft_block_size
         self.greedy_sampling = greedy_sampling or sampler is None
+        self.bypass_apc_cache = bypass_apc_cache
         self.apc = (
-            _apc.APCCoordinator(apc_manager, model) if apc_manager is not None else None
+            _apc.APCCoordinator(apc_manager, model, bypass_cache=bypass_apc_cache)
+            if apc_manager is not None else None
         )
         if self.apc is not None and not self.apc.enabled:
             self.apc = None
@@ -3197,7 +3242,8 @@ class BatchGenerator:
         )
 
     def _apc_exact_checkpoint_lengths(
-        self, ids_list: List[int], extra_hash: int = 0, stable_prefix_len: int = 0
+        self, ids_list: List[int], extra_hash: int = 0, stable_prefix_len: int = 0,
+        *, prefill_step_size: Optional[int] = None,
     ) -> List[int]:
         coordinator = getattr(self, "apc", None)
         if coordinator is not None:
@@ -3206,6 +3252,7 @@ class BatchGenerator:
                 self._apc_media_token_ids(),
                 extra_hash=extra_hash,
                 stable_prefix_len=stable_prefix_len,
+                prefill_step_size=prefill_step_size,
             )
         boundary = self._apc_exact_checkpoint_len(ids_list)
         return [boundary] if boundary > 0 else []
@@ -3214,7 +3261,7 @@ class BatchGenerator:
         """Look up an APC prefix for ``sequence``. Returns dict with matched
         blocks + suffix metadata when there is a usable hit, else None.
         """
-        if self.apc_manager is None:
+        if self.apc_manager is None or getattr(self, "bypass_apc_cache", False):
             return None
         uid, ids_list, max_toks, prompt_kwargs, lps, criteria = sequence
         if not ids_list or len(ids_list) < 2:
@@ -3411,7 +3458,7 @@ class BatchGenerator:
         Returns ``None`` if APC is disabled (in which case the caller should
         use the cold-only path).
         """
-        if self.apc_manager is None:
+        if self.apc_manager is None or getattr(self, "bypass_apc_cache", False):
             return None
 
         if picks is None:
@@ -3550,6 +3597,7 @@ class BatchGenerator:
             # genuine memory pressure is raised separately by the coordinator.
             return None
 
+        prefill_step_size = self._prefill_chunk_size(len(sequences))
         apc_meta = [
             {
                 "full_input_ids": full_ids[i],
@@ -3565,6 +3613,7 @@ class BatchGenerator:
                     full_ids[i],
                     self._apc_extra_hash(prompt_kwargs_list[i] or {}),
                     (prompt_kwargs_list[i] or {}).get("_apc_checkpoint_len", 0),
+                    prefill_step_size=prefill_step_size,
                 ),
             }
             for i in range(len(sequences))
@@ -3582,7 +3631,7 @@ class BatchGenerator:
             prompt_kwargs=merged_kwargs,
             logits_processors=logits_processors,
             thinking_budget_criteria=thinking_budget_criteria,
-            prefill_step_size=self._prefill_chunk_size(len(sequences)),
+            prefill_step_size=prefill_step_size,
             kv_bits=self.kv_bits,
             kv_key_bits=getattr(self, "kv_key_bits", None),
             kv_value_bits=getattr(self, "kv_value_bits", None),
@@ -3615,8 +3664,9 @@ class BatchGenerator:
         """Build per-row harvest metadata for a cold-prefill batch so the
         produced K/V are added to APC after prefill.
         """
-        if self.apc_manager is None:
+        if self.apc_manager is None or getattr(self, "bypass_apc_cache", False):
             return None
+        prefill_step_size = self._prefill_chunk_size(len(input_ids_list))
         meta: List[Optional[dict]] = []
         for ids_list, kw in zip(input_ids_list, prompt_kwargs_list):
             extra_hash = self._apc_extra_hash(kw or {})
@@ -3631,6 +3681,7 @@ class BatchGenerator:
                         list(ids_list),
                         extra_hash,
                         (kw or {}).get("_apc_checkpoint_len", 0),
+                        prefill_step_size=prefill_step_size,
                     ),
                 }
             )

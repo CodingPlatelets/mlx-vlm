@@ -10,7 +10,7 @@ from ..base import (
     create_attention_mask,
     scaled_dot_product_attention,
 )
-from ..cache import KVCache, RotatingKVCache, StaticPrefixKVCache
+from ..cache import CacheMemory, KVCache, RotatingKVCache, StaticPrefixKVCache
 from ..gemma4.gemma4 import MultimodalEmbedder, masked_scatter
 from ..gemma4.language import RMSNormNoScale
 from ..gemma4.vision import VisionModel
@@ -586,6 +586,78 @@ class EncoderModel(nn.Module):
             else:
                 caches.append(RotatingKVCache(max_size=self.text_config.sliding_window))
         return caches
+
+    def prefill_cache_memory(self, caches, prompt_length, prefill_step_size):
+        """Estimate the cold encoder cache layout without allocating K/V."""
+        embedding = self.decoder.embed_tokens
+        if isinstance(embedding, nn.QuantizedEmbedding):
+            hidden_dtype = (
+                mx.result_type(embedding.scales.dtype, embedding.biases.dtype)
+                if embedding.biases is not None
+                else mx.bfloat16
+            )
+        else:
+            hidden_dtype = embedding.weight.dtype
+
+        profiles = []
+        for layer, cache in zip(self.decoder.layers, caches, strict=True):
+            attention = layer.self_attn
+            activation_dtype = mx.result_type(
+                hidden_dtype, layer.input_layernorm.weight.dtype
+            )
+
+            def projection_dtype(projection):
+                dtype = activation_dtype
+                if isinstance(projection, nn.QuantizedLinear):
+                    if projection.biases is not None:
+                        dtype = mx.result_type(
+                            dtype, projection.scales.dtype, projection.biases.dtype
+                        )
+                else:
+                    dtype = mx.result_type(dtype, projection.weight.dtype)
+                bias = projection.get("bias")
+                return dtype if bias is None else mx.result_type(dtype, bias.dtype)
+
+            k_dtype = mx.result_type(
+                projection_dtype(attention.k_proj), attention.k_norm.weight.dtype
+            )
+            v_proj = attention.v_proj
+            v_dtype = projection_dtype(
+                v_proj if v_proj is not None else attention.k_proj
+            )
+            bytes_per_token = (
+                attention.n_kv_heads * attention.head_dim * (k_dtype.size + v_dtype.size)
+            )
+            if isinstance(cache, StaticPrefixKVCache):
+                profiles.append(
+                    CacheMemory(
+                        bytes_per_token=bytes_per_token, min_capacity=cache.max_size
+                    )
+                )
+            elif isinstance(cache, RotatingKVCache):
+                if prefill_step_size == 1:
+                    rounded = (prompt_length + cache.step - 1) // cache.step * cache.step
+                    capacity = min(cache.max_size, rounded)
+                    profiles.append(CacheMemory(fixed_bytes=bytes_per_token * capacity))
+                else:
+                    # Concat can grow beyond the ring window by the current
+                    # chunk, with no inplace allocation-step rounding.
+                    profiles.append(
+                        CacheMemory(
+                            bytes_per_token=bytes_per_token, window_size=cache.max_size
+                        )
+                    )
+            else:
+                profiles.append(
+                    CacheMemory(bytes_per_token=bytes_per_token, step=cache.step)
+                )
+            hidden_dtype = mx.result_type(
+                hidden_dtype,
+                layer.post_attention_layernorm.weight.dtype,
+                layer.post_feedforward_layernorm.weight.dtype,
+                self.language_model.layers[layer.layer_idx].layer_scalar.dtype,
+            )
+        return profiles
 
     def chunked_prefill_policy(
         self,

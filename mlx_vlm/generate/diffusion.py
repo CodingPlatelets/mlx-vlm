@@ -4,7 +4,7 @@ import logging
 import os
 import shutil
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import Any, Callable, Dict, Generator, List, Optional
 
 import mlx.core as mx
@@ -576,7 +576,8 @@ def stream_diffusion_generate(
     prefill_step_size: Optional[int] = None,
     decoder_input_ids: Optional[mx.array] = None,
     apc_manager: Optional[Any] = None,
-    apc_extra_hash: int = 0,
+    apc_extra_hash: Optional[int] = None,
+    bypass_apc_cache: bool = False,
     rng=None,
 ) -> Generator[GenerationResult, None, None]:
     if input_ids.shape[0] != 1:
@@ -675,58 +676,9 @@ def stream_diffusion_generate(
     else:
         attention_mask = attention_mask.astype(mx.bool_)
 
-    # DiffusionGemma's encoder cache is hybrid: rotating K/V for sliding
-    # attention and ordinary K/V for global attention. Reuse it through APC's
-    # exact checkpoint path; block concatenation would lose rotating-cache
-    # state. Static caches intentionally stay request-local because their
-    # preallocated layout is not interchangeable with dynamic checkpoints.
-    apc = None
-    apc_hit = None
     cached_tokens = 0
-    checkpoint_lengths = []
     full_token_ids = [int(token_id) for token_id in input_ids[0].tolist()]
     prompt_tic = time.perf_counter()
-    if apc_manager is not None and not diffusion_static_cache:
-        from ..apc import (
-            media_safe_prefix_min,
-            multimodal_token_ids_from_config,
-            prefix_contains_media_tokens,
-            prefix_leaves_text_only_suffix,
-        )
-        from ..apc_coordinator import APCCoordinator
-
-        candidate = APCCoordinator(apc_manager, model)
-        if candidate.enabled and candidate.is_checkpoint:
-            apc = candidate
-            apc.prepare_prefill(len(full_token_ids))
-            media_token_ids = multimodal_token_ids_from_config(model.config)
-            safe_lookup_min = max(
-                0,
-                media_safe_prefix_min(full_token_ids, media_token_ids) - 1,
-            )
-            apc_hit = apc.lookup(
-                full_token_ids,
-                extra_hash=int(apc_extra_hash or 0),
-                safe_lookup_min=safe_lookup_min,
-                suffix_is_text_only=lambda prefix_len: (
-                    prefix_leaves_text_only_suffix(
-                        full_token_ids,
-                        prefix_len,
-                        media_token_ids,
-                    )
-                ),
-                prefix_has_media=lambda prefix_len: prefix_contains_media_tokens(
-                    full_token_ids,
-                    prefix_len,
-                    media_token_ids,
-                ),
-            )
-            checkpoint_lengths = apc.checkpoint_lengths(
-                full_token_ids, media_token_ids, extra_hash=int(apc_extra_hash or 0)
-            )
-            if apc_hit is not None:
-                cached_tokens = int(apc_hit.get("prefix_len", 0) or 0)
-
     static_cache_length = _diffusion_static_cache_length(
         prompt_length,
         max_new_tokens,
@@ -740,18 +692,30 @@ def stream_diffusion_generate(
         )
         decoder_attention_mask[:, :prompt_length] = attention_mask
         cached_sequence_length = prompt_length
-        kv_cache = model.make_cache(max_size=static_cache_length)
     else:
         decoder_attention_mask = attention_mask if has_padding else None
         cached_sequence_length = prompt_length
-        kv_cache = (
-            apc.materialize_single(
-                apc_hit,
-                min_capacity_tokens=prompt_length,
-            )
-            if apc is not None and apc_hit is not None
-            else model.make_cache()
+
+    kv_cache = (
+        model.make_cache(max_size=static_cache_length)
+        if use_static_cache
+        else model.make_cache()
+    )
+    apc = None
+    if apc_manager is not None:
+        from ..apc_coordinator import APCCoordinator
+
+        # Static K/V buffers and requests without a semantic key use APC for
+        # memory admission only.
+        apc = APCCoordinator(
+            apc_manager,
+            model,
+            bypass_cache=(
+                bypass_apc_cache or use_static_cache or apc_extra_hash is None
+            ),
         )
+        if not apc.is_checkpoint:
+            apc.bypass_cache = True
     detokenizer = make_streaming_detokenizer(processor)
     prefill_policy_kwargs = {
         "attention_mask": attention_mask,
@@ -869,27 +833,89 @@ def stream_diffusion_generate(
             canvas_index += 1
             unprocessed_input_ids = input_ids if is_prefill else current_canvas
             if is_prefill:
-                prefill_start = cached_tokens
-                checkpoint_saved = cached_tokens > 0
-                for checkpoint_len in checkpoint_lengths:
-                    if checkpoint_len <= prefill_start:
-                        continue
-                    prefill_range(prefill_start, checkpoint_len)
-                    stored = apc.store_checkpoint(
-                        full_token_ids[:checkpoint_len],
-                        kv_cache,
-                        extra_hash=int(apc_extra_hash or 0),
-                    )
-                    checkpoint_saved = checkpoint_saved or stored
-                    prefill_start = checkpoint_len
-                prefill_range(prefill_start, prompt_length)
-                if apc is not None and not checkpoint_saved:
-                    apc.commit(
-                        kv_cache,
-                        full_token_ids,
-                        extra_hash=int(apc_extra_hash or 0),
-                        skip_first_n_tokens=cached_tokens,
-                    )
+                with ExitStack() as prefill:
+                    checkpoint_lengths = []
+                    if apc is not None:
+                        from ..apc import (
+                            APCAdmissionError,
+                            media_safe_prefix_min,
+                            multimodal_token_ids_from_config,
+                            prefix_contains_media_tokens,
+                            prefix_leaves_text_only_suffix,
+                        )
+
+                        effective_step = prefill_step_size if chunk_prefill else None
+                        layout = getattr(model, "diffusion_prefill_cache_memory", None)
+                        if callable(layout):
+                            apc_manager.memory_plan.components = layout(
+                                kv_cache, prompt_length, effective_step
+                            )
+                        prefill.callback(apc.finish_prefill)
+                        if apc.is_checkpoint and apc_extra_hash is not None:
+                            media_token_ids = multimodal_token_ids_from_config(model.config)
+                            apc_hit = apc.lookup(
+                                full_token_ids,
+                                extra_hash=apc_extra_hash,
+                                safe_lookup_min=max(
+                                    0, media_safe_prefix_min(full_token_ids, media_token_ids) - 1
+                                ),
+                                suffix_is_text_only=lambda length: prefix_leaves_text_only_suffix(
+                                    full_token_ids, length, media_token_ids
+                                ),
+                                prefix_has_media=lambda length: prefix_contains_media_tokens(
+                                    full_token_ids, length, media_token_ids
+                                ),
+                            )
+                            if apc_hit is not None:
+                                cached_tokens = apc_hit["prefix_len"]
+                            checkpoint_lengths = apc.checkpoint_lengths(
+                                full_token_ids,
+                                media_token_ids,
+                                extra_hash=apc_extra_hash,
+                                prefill_step_size=effective_step,
+                            )
+                        else:
+                            apc_hit = None
+                        if not apc.prepare_prefill(
+                            prompt_length,
+                            prefill_step_size=effective_step,
+                            prefix_lengths=[cached_tokens],
+                        ):
+                            raise APCAdmissionError(
+                                "The request cannot fit the APC prefill memory budget."
+                            )
+                        if apc_hit is not None:
+                            kv_cache = apc.materialize_single(
+                                apc_hit, min_capacity_tokens=prompt_length
+                            )
+                    prefill_start = cached_tokens
+                    checkpoint_saved = cached_tokens > 0
+                    for checkpoint_len in checkpoint_lengths:
+                        if checkpoint_len <= prefill_start:
+                            continue
+                        prefill_range(prefill_start, checkpoint_len)
+                        stored = apc.store_checkpoint(
+                            full_token_ids[:checkpoint_len],
+                            kv_cache,
+                            extra_hash=apc_extra_hash,
+                        )
+                        checkpoint_saved = checkpoint_saved or stored
+                        prefill_start = checkpoint_len
+                    prefill_range(prefill_start, prompt_length)
+                    if apc is not None:
+                        if (
+                            apc.is_checkpoint
+                            and apc_extra_hash is not None
+                            and not checkpoint_saved
+                        ):
+                            apc.commit(
+                                kv_cache,
+                                full_token_ids,
+                                extra_hash=apc_extra_hash,
+                                skip_first_n_tokens=cached_tokens,
+                            )
+                        apc.observe_cache(kv_cache, prompt_length)
+                    mx.eval([c.state for c in kv_cache])
             else:
                 kv_cache = model.diffusion_update_cache(
                     unprocessed_input_ids,
@@ -897,7 +923,6 @@ def stream_diffusion_generate(
                 )
 
             if is_prefill:
-                mx.eval([c.state for c in kv_cache])
                 prompt_time = time.perf_counter() - tic
                 generation_tic = time.perf_counter()
                 is_prefill = False

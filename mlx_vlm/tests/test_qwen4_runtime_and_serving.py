@@ -8,13 +8,14 @@ import os
 import runpy
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 from queue import Queue
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, RLock, Thread
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -27,6 +28,7 @@ except ImportError as exc:
     raise unittest.SkipTest(str(exc)) from exc
 
 from mlx_vlm import macos_image_accel
+from mlx_vlm import apc
 from mlx_vlm.fp8 import transform_fp8_weights
 from mlx_vlm.generate.ar import (
     BatchGenerator,
@@ -61,13 +63,15 @@ from mlx_vlm.server.generation import (
     GenerationArguments,
     GenerationContext,
     GenerationMetrics,
+    GenerationWorkerUnavailable,
     QueuedGenerationRequest,
     ResponseGenerator,
     StreamingToken,
+    _chat_preprocessing,
     _request_handle,
     run_with_request_handle,
 )
-from mlx_vlm.server.schemas import GenerationTimings
+from mlx_vlm.server.schemas import CompactRequest, GenerationTimings
 from mlx_vlm.speculative import mtp
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.common import _record_speculative_round
@@ -85,6 +89,7 @@ def worker_stub(queue_size=2):
     worker = ResponseGenerator.__new__(ResponseGenerator)
     worker.requests = Queue(queue_size)
     worker._request_lock = Lock()
+    worker._admission_changed = Condition(worker._request_lock)
     worker._cancel_lock = Lock()
     worker._live_requests = {}
     worker._cancelled = set()
@@ -96,6 +101,17 @@ def worker_stub(queue_size=2):
 
 
 class PromptCacheTests(unittest.TestCase):
+    def test_cpu_wired_limit_ignores_available_metal_device(self):
+        from mlx_vlm.generate.common import wired_limit
+
+        with (
+            patch.object(mx, "default_device", return_value=mx.cpu),
+            patch.object(mx.metal, "is_available", return_value=True),
+            patch.object(mx, "device_info") as device_info,
+            wired_limit(SimpleNamespace()),
+        ):
+            device_info.assert_not_called()
+
     def test_unconsumed_bonus_is_reprocessed_next_turn(self):
         for ids, committed in (([1, 2, 3], 2), ([1, 2, 3, 4, 5], 4)):
             with self.subTest(ids=ids):
@@ -337,10 +353,9 @@ class QSARuntimeTests(unittest.TestCase):
 
 
 class CacheTransactionTests(unittest.TestCase):
-    def test_abort_preserves_materialized_committed_replay(self):
+    def test_abort_defers_committed_replay_materialization(self):
         state = mx.ones((1, 2))
         cache = ArraysCache(2)
-        cache[1] = mx.zeros_like(state)
         replay = SimpleNamespace(
             _rows=[SimpleNamespace(length=2)], pending=False,
             abort=lambda: None, materialize=lambda: state,
@@ -348,8 +363,10 @@ class CacheTransactionTests(unittest.TestCase):
         cache._gdn_replay = replay
         transaction = start_speculative_cache([cache], 4)
         transaction.abort()
-        self.assertIsNone(cache._gdn_replay)
+        self.assertIs(cache._gdn_replay, replay)
+        self.assertEqual(replay._rows[0].length, 2)
         self.assertIs(cache[1], state)
+        self.assertIsNone(cache._gdn_replay)
         self.assertFalse(cache.is_speculating)
 
     def test_abort_and_commit_restore_all_layers_on_injected_failure(self):
@@ -393,6 +410,188 @@ class CacheTransactionTests(unittest.TestCase):
 
 
 class SpeculativeRequestTests(unittest.TestCase):
+    def test_qwen4_mtp_verified_suffix_appends_once_with_bonus_only_readout(self):
+        from mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp import (
+            Qwen4ExpMTPDraftModel,
+        )
+
+        class Mixer:
+            hc_norm = object()
+
+            def __call__(self, hidden, *, normed):
+                mixer_shapes.append((hidden.shape, normed.shape))
+                return hidden
+
+        class Layer:
+            def _forward_hc(self, hidden, tokens, mask, cache, positions, ple, *, next_norm):
+                decoder_inputs.append((tokens.tolist(), hidden.tolist(), positions.tolist()))
+                append(cache, tokens[:, None, :, None].astype(mx.float32))
+                return hidden, hidden if next_norm is not None else None
+
+        def lm_head(hidden):
+            lm_head_shapes.append(hidden.shape)
+            return mx.concatenate((-hidden, hidden), axis=-1)
+
+        def sampler(logits):
+            return mx.argmax(logits, axis=-1)
+
+        cases = ((2, 0), (2, 1), (2, 2), (2, 3), (0, 1), (0, 2), (0, 3))
+        for batch in (1, 2):
+            for appended, accepted in cases:
+                for continuing in (False, True):
+                    with self.subTest(
+                        batch=batch, appended=appended, accepted=accepted,
+                        continuing=continuing,
+                    ):
+                        decoder_inputs, mixer_shapes, lm_head_shapes = [], [], []
+                        draft = Qwen4ExpMTPDraftModel.__new__(Qwen4ExpMTPDraftModel)
+                        AutoregressiveMTPDraftModel.__init__(draft, SimpleNamespace())
+                        draft.layers = [Layer()]
+                        draft.hyper_connection_mixer = Mixer()
+                        draft.fuse_inputs = lambda embedding, hidden: hidden
+                        draft._input_embed = lambda tokens: tokens
+                        draft._lm_head_fn = lm_head
+                        cache = BatchQSAKVCache([0]).single_type()
+                        draft._cache = [cache]
+                        draft._next_position = 2 if batch == 1 else mx.full((batch,), 2)
+                        prefix = mx.arange(1, 1 + 2 * batch, dtype=mx.float32)
+                        prefix = prefix.reshape(batch, 1, 2, 1)
+                        append(cache, prefix)
+                        restore = draft.draft_round_rollback()
+
+                        ids = mx.arange(10, 10 + 4 * batch).reshape(batch, 4)
+                        hidden = ids[..., None].astype(mx.float32)
+                        if appended:
+                            append(cache, hidden[:, None, :appended, :])
+                            draft._round_appended = appended
+                            draft._next_position = draft._next_position + appended
+
+                        proposals = ids[:, :3]
+                        next_tokens = [
+                            row[:accepted] + (row[-1:] if continuing else [])
+                            for row in ids.tolist()
+                        ]
+                        emitted = next_tokens if continuing else [[] for _ in range(batch)]
+                        draft.accept_verified_tokens_batch(
+                            hidden, proposals, [accepted] * batch, emitted,
+                            sampler, mx.int32, greedy=True,
+                        )
+                        kept = min(appended, accepted)
+                        end = accepted + continuing
+                        if end > kept:
+                            self.assertEqual(decoder_inputs, [(
+                                [row[kept:] for row in next_tokens],
+                                hidden[:, kept:end].tolist(),
+                                [list(range(2 + kept, 2 + end))] * batch,
+                            )])
+                        else:
+                            self.assertEqual(decoder_inputs, [])
+
+                        self.assertEqual(cache.offset, 2 + end)
+                        self.assertEqual(cache.index_offset, 2 + end)
+                        self.assertEqual(draft._round_appended, 0)
+                        expected_lengths = [2 + end] * batch
+                        position = draft._next_position
+                        self.assertEqual([position] if batch == 1 else position.tolist(),
+                                         expected_lengths)
+                        self.assertEqual(cache.state[0][:, 0, :, 0].tolist(),
+                                         [row + extra for row, extra in zip(
+                                             prefix[:, 0, :, 0].tolist(), next_tokens)])
+                        if continuing:
+                            self.assertEqual(mixer_shapes, [((batch, 1, 1), (batch, 1, 1))])
+                            self.assertEqual(lm_head_shapes, [(batch, 1, 1)])
+                            self.assertEqual(draft._seed_token.tolist(), [[1]] * batch)
+                            self.assertEqual(draft._seed_hidden.tolist(),
+                                             hidden[:, accepted:accepted + 1].tolist())
+                        else:
+                            self.assertEqual(mixer_shapes, [])
+                            self.assertEqual(lm_head_shapes, [])
+                            self.assertIsNone(draft._seed_token)
+
+                        restore()
+                        self.assertEqual((cache.offset, cache.index_offset), (2, 2))
+                        self.assertTrue(mx.array_equal(cache.state[0], prefix).item())
+                        position = draft._next_position
+                        self.assertEqual([position] if batch == 1 else position.tolist(),
+                                         [2] * batch)
+                        self.assertIsNone(draft._seed_token)
+                        self.assertIsNone(draft._seed_hidden)
+
+    def test_qwen4_mtp_uses_eight_configured_depth_rounds_before_adapting(self):
+        from mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp import (
+            Qwen4ExpMTPDraftModel,
+        )
+
+        draft = Qwen4ExpMTPDraftModel.__new__(Qwen4ExpMTPDraftModel)
+        AutoregressiveMTPDraftModel.__init__(draft, SimpleNamespace(block_size=2))
+        block_size = mtp._dflash_block_total(draft, None)
+        self.assertEqual(block_size, 4)
+        depths = mtp._MTPDepthHistory()
+        depths.record(1, 2)
+        self.assertEqual(depths.warmup_rounds, 0)
+        for _ in range(8):
+            self.assertEqual(mtp._mtp_next_block_size(draft, block_size, 2, 48, depths), 2)
+            depths.record(2, 2)
+            _record_speculative_round(draft, 0, 1)
+        self.assertEqual(mtp._mtp_next_block_size(draft, 4, 2, 40, depths), 2)
+        for _ in range(24):
+            depths.record(2, 2)
+            _record_speculative_round(draft, 1, 1)
+        self.assertEqual(mtp._mtp_next_block_size(draft, 4, 2, 16, depths), 4)
+        self.assertEqual(mtp._mtp_next_block_size(draft, 4, 2, 3, depths), 3)
+
+    def test_mtp_peer_cannot_consume_an_unexecuted_depth_probe(self):
+        class Draft(AutoregressiveMTPDraftModel):
+            prefer_requested_block_size = False
+            adaptive_mtp_warmup_rounds = 1
+            adaptive_mtp_probe_requested_size = True
+            uses_target_shared_kv = False
+
+            def draft_block(self, _bonus, _hidden, _mask, block_size, *_args, **_kwargs):
+                return mx.zeros((1, block_size - 1), dtype=mx.int32)
+
+            def accept_verified_tokens(self, *_args, **_kwargs):
+                pass
+
+        executed_depths = []
+
+        def verify(_model, inputs, caches, *_args, **_kwargs):
+            executed_depths.append(inputs.shape[1])
+            return mtp._MTPVerifyResult(
+                mx.zeros((*inputs.shape, 4)),
+                {},
+                mx.ones_like(inputs),
+                start_speculative_cache(caches, inputs.shape[1]),
+            )
+
+        batch = mtp.MTPBatch.__new__(mtp.MTPBatch)
+        batch.model = SimpleNamespace()
+        batch.draft = Draft(SimpleNamespace(block_size=2))
+        batch.cache = []
+        batch.sampler = lambda logits: mx.argmax(logits, axis=-1)
+        batch.dtype = mx.int32
+        batch.greedy = True
+        batch.positioned = False
+        batch.block_size = batch.requested_block_size = 4
+        batch.configured_block_size = 2
+        batch.rope_deltas = batch._profile_rows = None
+        batch.rows = [
+            mtp._MTPRow(draft, mtp._SpeculativeSamplerRNG(draft, enabled=False),
+                        mx.zeros((1, 1, 4)), 1, 1)
+            for draft in (Draft(batch.draft.config), Draft(batch.draft.config))
+        ]
+        first, _ = batch.rows
+        first.depth_history.record(2, batch.configured_block_size)
+        _record_speculative_round(first.draft, 0, 1)
+        with patch.object(mtp, "_mtp_verify_target", side_effect=verify):
+            batch.step([20, 9], [1, 1])
+            self.assertEqual(first.depth_history.largest_block, 2)
+            batch.filter([0])
+            batch.step([19], [2])
+            self.assertEqual(first.depth_history.largest_block, 4)
+            batch.step([18], [3])
+        self.assertEqual(executed_depths, [2, 4, 2])
+
     def test_drafter_rollback_stop_truncation_and_request_stats(self):
         class Draft(AutoregressiveMTPDraftModel):
             def draft_block(self, bonus, *_args, **_kwargs):
@@ -406,12 +605,6 @@ class SpeculativeRequestTests(unittest.TestCase):
                     raise RuntimeError("injected drafter commit")
 
         config = SimpleNamespace(block_size=3)
-        drafts = [Draft(config), Draft(config)]
-        for i, draft in enumerate(drafts):
-            draft.fail = i == 1
-            draft._cache = [BatchQSAKVCache([0]).single_type()]
-        target = BatchQSAKVCache([0, 0])
-        append(target, mx.zeros((2, 1, 1, 4), dtype=mx.int32))
 
         def verify(_model, inputs, caches, *_args, **_kwargs):
             txn = start_speculative_cache(caches, inputs.shape[1])
@@ -421,24 +614,35 @@ class SpeculativeRequestTests(unittest.TestCase):
                 mx.zeros((2, 3, 4)), {}, mx.array([[6, 7, 8], [4, 7, 8]]), txn
             )
 
-        batch = mtp.MTPBatch.__new__(mtp.MTPBatch)
-        batch.model = SimpleNamespace()
-        batch.draft = Draft(config)
-        batch.cache = [target]
-        batch.sampler = lambda logits: mx.argmax(logits, axis=-1)
-        batch.dtype = mx.int32
-        batch.greedy = True
-        batch.positioned = False
-        batch.block_size = batch.configured_block_size = 3
-        batch.requested_block_size = 3
-        batch.rope_deltas = None
-        batch._profile_rows = None
-        batch.stop_check = lambda token: token == 7
-        batch.rows = [
-            mtp._MTPRow(draft, mtp._SpeculativeSamplerRNG(draft, enabled=False),
-                        mx.zeros((1, 1, 4)), 3, 1)
-            for draft in drafts
-        ]
+        def new_batch(fail_second):
+            drafts = [Draft(config), Draft(config)]
+            for i, draft in enumerate(drafts):
+                draft.fail = fail_second and i == 1
+                draft._cache = [BatchQSAKVCache([0]).single_type()]
+            target = BatchQSAKVCache([0, 0])
+            append(target, mx.zeros((2, 1, 1, 4), dtype=mx.int32))
+            batch = mtp.MTPBatch.__new__(mtp.MTPBatch)
+            batch.model = SimpleNamespace()
+            batch.draft = Draft(config)
+            batch.cache = [target]
+            batch.sampler = lambda logits: mx.argmax(logits, axis=-1)
+            batch.dtype = mx.int32
+            batch.greedy = True
+            batch.positioned = False
+            batch.block_size = batch.configured_block_size = 3
+            batch.requested_block_size = 3
+            batch.rope_deltas = None
+            batch._profile_rows = None
+            batch.stop_check = lambda token: token == 7
+            batch.rows = [
+                mtp._MTPRow(draft, mtp._SpeculativeSamplerRNG(draft, enabled=False),
+                            mx.zeros((1, 1, 4)), 3, 1)
+                for draft in drafts
+            ]
+            return batch, target, drafts
+
+        batch, target, drafts = new_batch(True)
+        baseline, baseline_cache, baseline_drafts = new_batch(False)
         with patch.object(mtp, "_mtp_verify_target", side_effect=verify):
             with self.assertRaisesRegex(RuntimeError, "injected drafter commit"):
                 batch.step([4, 4], [1, 1])
@@ -448,11 +652,76 @@ class SpeculativeRequestTests(unittest.TestCase):
                 self.assertEqual(draft._next_position, 0)
                 self.assertIsNone(draft._seed_token)
                 self.assertEqual(draft.accept_lens, [])
+            self.assertTrue(all(row.depth_history.largest_block == 0 for row in batch.rows))
             drafts[1].fail = False
             self.assertEqual(batch.step([4, 4], [1, 1]), [[6, 7], [4]])
+            self.assertEqual(baseline.step([4, 4], [1, 1]), [[6, 7], [4]])
         self.assertEqual(target.row_ends, (3, 2))
+        self.assertEqual(target.row_ends, baseline_cache.row_ends)
+        self.assertEqual(target.index_row_ends, baseline_cache.index_row_ends)
+        for i, (draft, expected) in enumerate(zip(drafts, baseline_drafts)):
+            self.assertEqual(batch.rows[i].bonus, baseline.rows[i].bonus)
+            self.assertEqual(batch.rows[i].position, baseline.rows[i].position)
+            self.assertTrue(mx.array_equal(target.extract(i).keys, baseline_cache.extract(i).keys).item())
+            self.assertTrue(mx.array_equal(draft._cache[0].keys, expected._cache[0].keys).item())
+            self.assertTrue(mx.array_equal(draft._seed_token, expected._seed_token).item())
         self.assertEqual(batch.stats(0), (1, 1, 2))
         self.assertEqual(batch.stats(1), (1, 0, 2))
+
+    def test_qwen4_mtp_fused_input_projection_preserves_bf16_rounding(self):
+        import mlx.nn as nn
+
+        from mlx_vlm.models.qwen4_exp.language import Qwen4ExpRMSNorm
+        from mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp import (
+            Qwen4ExpMTPDraftModel,
+            _mtp_vectorized_gemv_available,
+        )
+
+        if not _mtp_vectorized_gemv_available():
+            self.skipTest("requires the M5 Ultra vectorized BF16 GEMV")
+        width = 1024
+        draft = Qwen4ExpMTPDraftModel.__new__(Qwen4ExpMTPDraftModel)
+        nn.Module.__init__(draft)
+        draft.args = SimpleNamespace(hidden_size=width, hc_count=4)
+        draft.fc_embedding = nn.Linear(width, width, bias=False)
+        draft.fc_hidden = nn.Linear(width, width, bias=False)
+        draft.pre_fc_norm_embedding = Qwen4ExpRMSNorm(width)
+        draft.pre_fc_norm_hidden = Qwen4ExpRMSNorm(4 * width)
+        draft.set_dtype(mx.bfloat16)
+        draft.eval()
+        for batch, length in ((1, 1), (1, 2), (1, 3), (1, 4), (2, 1), (1, 5)):
+            embedding = mx.random.normal((batch, length, width), key=mx.random.key(7)).astype(mx.bfloat16)
+            hidden = mx.random.normal((batch, length, 4 * width), key=mx.random.key(11)).astype(mx.bfloat16)
+            eligible = batch == 1 and length <= 4
+            with patch.dict(os.environ, {"QWEN4_MTP_FUSED_INPUTS": "0"}):
+                expected = (
+                    mx.concatenate([
+                        draft.fuse_inputs(embedding[:, token:token + 1], hidden[:, token:token + 1])
+                        for token in range(length)
+                    ], axis=1)
+                    if eligible else draft.fuse_inputs(embedding, hidden)
+                )
+            with patch.dict(os.environ, {"QWEN4_MTP_FUSED_INPUTS": "1"}):
+                direct = draft._fused_draft_inputs(embedding, hidden)
+                self.assertEqual(direct is not None, eligible)
+                actual = direct if direct is not None else draft.fuse_inputs(embedding, hidden)
+            self.assertTrue(mx.array_equal(actual, expected).item())
+
+        def odd_offset(x):
+            storage = mx.concatenate([mx.zeros((1,), dtype=x.dtype), x.flatten()])
+            mx.eval(storage)
+            return storage[1:].reshape(x.shape)
+
+        embedding = mx.random.normal((1, 4, width), key=mx.random.key(19)).astype(mx.bfloat16)
+        hidden = mx.random.normal((1, 4, 4 * width), key=mx.random.key(23)).astype(mx.bfloat16)
+        with patch.dict(os.environ, {"QWEN4_MTP_FUSED_INPUTS": "1"}):
+            expected = draft._fused_draft_inputs(embedding, hidden)
+            mx.eval(expected)
+            draft.fc_embedding.weight = odd_offset(draft.fc_embedding.weight)
+            draft.fc_hidden.weight = odd_offset(draft.fc_hidden.weight)
+            actual = draft._fused_draft_inputs(odd_offset(embedding), odd_offset(hidden))
+        self.assertIsNotNone(actual)
+        self.assertTrue(mx.array_equal(actual, expected).item())
 
     def test_history_bounded_while_lifetime_counters_continue(self):
         draft = SimpleNamespace(accept_lens=[], draft_lens=[])
@@ -465,6 +734,317 @@ class SpeculativeRequestTests(unittest.TestCase):
 
 
 class ServingTests(unittest.TestCase):
+    def test_worker_retirement_after_capture_rejects_preprocess_and_compaction(self):
+        from mlx_vlm.server import _app_module as app, compaction
+
+        worker = worker_stub()
+        worker._run_impl = lambda: None
+        worker._tokenizer_lock = RLock()
+        config = SimpleNamespace(model_type="qwen4", max_position_embeddings=128)
+        model, processor = SimpleNamespace(config=config), SimpleNamespace()
+        worker.model, worker.processor = model, processor
+        with (
+            patch.object(app.runtime, "response_generator", worker),
+            patch.object(app.runtime, "model_cache", {"model": model, "processor": processor}),
+        ):
+            resources = app._get_generation_resources(lambda _: (model, processor, config), "demo")
+        with (
+            patch("mlx_vlm.server.generation.clear_mlx_streams"),
+            patch("mlx_vlm.server.generation.mx.clear_cache"),
+            patch("mlx_vlm.server.generation.prepare_inputs") as prepare,
+        ):
+            worker._run()
+            self.assertIsNone(worker.model)
+            self.assertIs(resources.model, model)
+            self.assertIs(resources.processor, processor)
+            with self.assertRaises(GenerationWorkerUnavailable) as raised:
+                resources.worker._cpu_preprocess("prompt")
+            self.assertEqual(raised.exception.status_code, 503)
+
+            with self.assertRaises(GenerationWorkerUnavailable):
+                asyncio.run(compaction.compact_response_context(
+                    CompactRequest(model="demo", input="hello", max_output_tokens=8),
+                    [{"type": "message", "role": "user", "content": "hello"}],
+                    resources, None,
+                    build_gen_args=lambda *a, **k: GenerationArguments(max_tokens=8),
+                    apply_chat_template=lambda *a, **k: "prompt",
+                    generate=lambda **kwargs: self.fail("retired worker must reject admission"),
+                ))
+            prepare.assert_not_called()
+
+    def test_inflight_preprocessing_retains_resources_until_admission_rejects(self):
+        worker = worker_stub()
+        worker._ready.set()
+        worker._load_error = None
+        worker._run_impl = lambda: None
+        worker._tokenizer_lock = RLock()
+        worker.config = SimpleNamespace(model_type="qwen4")
+        worker.model = SimpleNamespace(config=worker.config)
+        worker.processor = processor = SimpleNamespace()
+        started, retiring = Event(), Event()
+        fail_pending_requests = worker._fail_pending_requests
+
+        def prepare(captured_processor, **kwargs):
+            self.assertIs(captured_processor, processor)
+            started.set()
+            self.assertTrue(retiring.wait(5))
+            self.assertIs(worker.processor, processor)
+            return {"input_ids": mx.array([[1, 2, 3]])}
+
+        def fail(message):
+            fail_pending_requests(message)
+            retiring.set()
+
+        with (
+            patch.object(worker, "_fail_pending_requests", side_effect=fail),
+            patch("mlx_vlm.server.generation.clear_mlx_streams"),
+            patch("mlx_vlm.server.generation.mx.clear_cache"),
+            patch("mlx_vlm.server.generation.prepare_inputs", side_effect=prepare),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            pending = pool.submit(worker.generate, "prompt")
+            self.assertTrue(started.wait(5))
+            retire = pool.submit(worker._run)
+            with self.assertRaises(GenerationWorkerUnavailable):
+                pending.result(timeout=5)
+            retire.result(timeout=5)
+        self.assertIsNone(worker.processor)
+        self.assertTrue(worker.requests.empty())
+
+    def test_stop_sentinel_during_live_decode_prevents_an_idle_block(self):
+        worker = worker_stub()
+        worker.requests.put(None)
+        get = worker.requests.get
+
+        def nonblocking_get(block=True, timeout=None):
+            self.assertFalse(block, "A retired decode row cannot wait after the stop sentinel")
+            return get(block, timeout)
+
+        with patch.object(worker.requests, "get", side_effect=nonblocking_get):
+            self.assertEqual(
+                worker._collect_pending_requests(active=True, capacity=1), ([], True)
+            )
+            self.assertTrue(worker._stop)
+            self.assertEqual(
+                worker._collect_pending_requests(active=False, idle_timeout=None), ([], True)
+            )
+
+    def test_stop_and_join_accepts_worker_without_admission_condition(self):
+        worker = ResponseGenerator.__new__(ResponseGenerator)
+        worker.requests = Queue()
+        worker._thread = Mock()
+        worker._thread.is_alive.return_value = False
+        worker.stop_and_join(timeout=0.5)
+        self.assertTrue(worker._stop)
+        self.assertIsNone(worker.requests.get_nowait())
+        worker._thread.join.assert_called_once_with(timeout=0.5)
+
+    def test_prefill_refusal_skips_ple_and_gpu_embedding(self):
+        worker = worker_stub()
+        worker._log_prefill_started = Mock(return_value={})
+        worker._gpu_embed = Mock()
+        coordinator = SimpleNamespace(prepare_prefill=Mock(return_value=False), finish_prefill=Mock())
+        engine = SimpleNamespace(apc=coordinator, _prefill_chunk_size=lambda _: 256,
+                                 _start_vision_ple_prefetch=Mock(), insert=Mock())
+        request = QueuedGenerationRequest(
+            Queue(), {"input_ids": mx.array([[1, 2]]), "pixel_values": mx.ones((1, 1))},
+            2, GenerationArguments(bypass_apc_cache=True),
+        )
+        active = {}
+        with self.assertRaisesRegex(apc.APCAdmissionError, "prefill embeddings"):
+            worker._start_batch_request(request, engine, active, None)
+        coordinator.prepare_prefill.assert_called_once_with(2, prefill_step_size=256)
+        coordinator.finish_prefill.assert_called_once_with()
+        engine._start_vision_ple_prefetch.assert_not_called()
+        worker._gpu_embed.assert_not_called()
+        engine.insert.assert_not_called()
+        self.assertFalse(active)
+
+    def test_unqueued_prefill_releases_memory_reservation_and_owned_resources(self):
+        for scenario in ("cancelled", "cold_embedding_error", "warm_embedding_error"):
+            with self.subTest(scenario=scenario):
+                worker = worker_stub()
+                worker._log_prefill_started = Mock(return_value={})
+                worker.model = SimpleNamespace(get_cached_prefix_embeddings=Mock())
+                worker._gpu_embed = Mock(side_effect=RuntimeError("injected embedding failure"))
+                ids = mx.array([[1, 2]])
+                handle = worker.new_request()
+                worker._live_requests[handle] = None
+                prefetch = Mock()
+
+                def start_prefetch(*args):
+                    if scenario == "cancelled":
+                        handle.cancelled.set()
+                    return ids.reshape(-1).tolist(), prefetch
+
+                coordinator = SimpleNamespace(
+                    prepare_prefill=Mock(return_value=True), finish_prefill=Mock(),
+                    is_checkpoint=scenario == "warm_embedding_error",
+                )
+                pick = {"warm_cache": [], "prefix_len": 1}
+                engine = SimpleNamespace(
+                    apc=coordinator, _prefill_chunk_size=lambda _: 256,
+                    _start_vision_ple_prefetch=Mock(side_effect=start_prefetch),
+                    _apc_pick_for=Mock(return_value=pick),
+                    _apc_prefix_has_media_tokens=Mock(return_value=True),
+                    _release_prefill_pick=Mock(), insert=Mock(),
+                )
+                request = QueuedGenerationRequest(
+                    handle.rqueue, {"input_ids": ids, "pixel_values": mx.ones((1, 1))},
+                    2, GenerationArguments(), apc_semantic_hash=42, handle=handle,
+                )
+                active = {}
+                if scenario == "cancelled":
+                    self.assertIs(worker._start_batch_request(request, engine, active, None), engine)
+                    self.assertNotIn(handle, worker._live_requests)
+                    worker._gpu_embed.assert_not_called()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "injected embedding failure"):
+                        worker._start_batch_request(request, engine, active, None)
+                coordinator.finish_prefill.assert_called_once_with()
+                if scenario == "warm_embedding_error":
+                    engine._release_prefill_pick.assert_called_once_with(pick)
+                    prefetch.close.assert_not_called()
+                else:
+                    prefetch.close.assert_called_once_with()
+                engine.insert.assert_not_called()
+                self.assertFalse(active)
+
+    def test_apc_bypass_keeps_batch_memory_admission_without_checkpoint_access(self):
+        worker = worker_stub()
+        worker.model = SimpleNamespace(
+            language_model=object(), get_cached_prefix_embeddings=lambda *args: None,
+        )
+        worker.tokenizer = worker.processor = None
+        worker.stop_tokens = ()
+        worker.kv_bits = worker.kv_group_size = None
+        worker.kv_quant_scheme = "uniform"
+        worker.quantized_kv_start = 0
+        worker.draft_model = worker.draft_kind = None
+        worker.apc_manager = object()
+        worker._effective_draft_block_size = lambda: None
+        worker._log_prefill_started = lambda *args, **kwargs: {}
+        worker._emit_prompt_progress = lambda *args: None
+        worker._make_sampler = lambda args: None
+        worker._make_logits_processors = lambda *args: []
+        ids = mx.array([[1, 2, 3]])
+        worker._gpu_embed = lambda *args, **kwargs: (ids, {})
+        keys = []
+        for bypass in (False, True):
+            with self.subTest(bypass=bypass):
+                request = QueuedGenerationRequest(
+                    Queue(), {"input_ids": ids, "pixel_values": mx.ones((1, 1))}, 3,
+                    GenerationArguments(bypass_apc_cache=bypass, cache_checkpoint_len=2),
+                    apc_semantic_hash=42,
+                )
+                keys.append(worker._batch_key(request))
+                with (
+                    patch("mlx_vlm.server.generation.BatchGenerator") as generator,
+                    patch("mlx_vlm.server.generation._ServerTokenStreamer"),
+                    patch("mlx_vlm.server.generation.make_streaming_detokenizer"),
+                    patch.object(worker, "_gpu_embed", wraps=worker._gpu_embed) as embed,
+                ):
+                    engine = generator.return_value
+                    coordinator = engine.apc
+                    coordinator.is_checkpoint = True
+                    engine._apc_pick_for.return_value = None
+                    engine._start_vision_ple_prefetch.return_value = (ids, None)
+                    engine.uid_count = 1
+                    engine.insert.return_value = (1,)
+                    worker._start_batch_request(request, None, {}, None)
+                self.assertIs(
+                    generator.call_args.kwargs["apc_manager"],
+                    worker.apc_manager,
+                )
+                self.assertEqual(generator.call_args.kwargs["bypass_apc_cache"], bypass)
+                coordinator.prepare_prefill.assert_called_once()
+                self.assertEqual(engine._apc_pick_for.call_count, int(not bypass))
+                self.assertEqual(embed.call_args.kwargs["apc_semantic_hash"], None if bypass else 42)
+                kwargs = engine.insert.call_args.kwargs["prompt_kwargs"][0]
+                self.assertEqual(kwargs, {} if bypass else {"_apc_checkpoint_len": 2})
+        self.assertNotEqual(*keys)
+
+    def test_diffusion_bypass_keeps_manager_without_a_cache_mode(self):
+        worker = worker_stub()
+        worker.model = SimpleNamespace(language_model=object())
+        worker.processor = worker.tokenizer = SimpleNamespace()
+        worker.apc_manager = object()
+        worker.apc_mode = None
+        with patch(
+            "mlx_vlm.server.generation.stream_diffusion_generate_from_kwargs",
+            return_value=(result for result in ()),
+        ) as stream:
+            list(worker._generate_diffusion(
+                1, Queue(), {"input_ids": mx.array([[1, 2, 3]])},
+                GenerationArguments(bypass_apc_cache=True), set(), apc_semantic_hash=42,
+            ))
+        options = stream.call_args.args[7]
+        self.assertIs(options["_apc_manager"], worker.apc_manager)
+        self.assertTrue(options["_apc_bypass_cache"])
+        self.assertNotIn("_apc_semantic_hash", options)
+
+    def test_openai_apc_bypass_header_uses_the_acquired_model_snapshot(self):
+        from fastapi.testclient import TestClient
+
+        from mlx_vlm.generate import GenerationResult
+        from mlx_vlm.server import _app_module as app, openai
+
+        model, processor, config = object(), SimpleNamespace(), {}
+        cache_a, cache_b, vision_cache = object(), object(), object()
+        result = GenerationResult(
+            text="done", prompt_tokens=3, generation_tokens=1, total_tokens=4,
+            prompt_tps=10.0, generation_tps=5.0, peak_memory=0.1,
+        )
+
+        def load(*args):
+            self.assertTrue(app._model_load_lock._is_owned())
+            return model, processor, config
+
+        def render(actual_processor, *args, **kwargs):
+            self.assertIs(actual_processor, processor)
+            # A concurrent request may publish a different model before this
+            # request reaches its streaming or fallback generation closure.
+            with app._model_load_lock:
+                app.runtime.response_generator = object()
+                app.runtime.apc_manager = cache_b
+                app.runtime.model_cache = {"model": object(), "apc_manager": cache_b}
+            return "prompt"
+
+        client = TestClient(app.app)
+        endpoints = (
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}]}),
+            ("/v1/responses", {"input": "hello"}),
+        )
+        for endpoint, prompt in endpoints:
+            for stream in (False, True):
+                for bypass in (False, True):
+                    with (
+                        self.subTest(endpoint=endpoint, stream=stream, bypass=bypass),
+                        patch.object(app.runtime, "response_generator", None),
+                        patch.object(app.runtime, "apc_manager", cache_a),
+                        patch.object(app.runtime, "model_cache", {
+                            "model": model, "processor": processor,
+                            "apc_manager": cache_a, "vision_cache": vision_cache,
+                        }),
+                        patch.object(openai, "get_cached_model", side_effect=load),
+                        patch.object(openai, "apply_chat_template", side_effect=render),
+                        patch.object(openai, "_infer_tool_parser_from_processor", return_value=None),
+                        patch.object(openai, "_build_gen_args", side_effect=lambda *a, **k: GenerationArguments()),
+                        patch.object(openai, "generate", return_value=result) as generate,
+                        patch.object(openai, "stream_generate", return_value=iter([result])) as stream_generate,
+                    ):
+                        response = client.post(
+                            endpoint, json={"model": "demo", "stream": stream, **prompt},
+                            headers={"X-APC-Cache": "Bypass"} if bypass else {},
+                        )
+                        self.assertEqual(response.status_code, 200, response.text)
+                        backend = stream_generate if stream else generate
+                        backend.assert_called_once()
+                        self.assertIs(backend.call_args.kwargs["processor"], processor)
+                        self.assertIs(backend.call_args.kwargs["vision_cache"], vision_cache)
+                        self.assertIs(backend.call_args.kwargs["apc_manager"], cache_a)
+                        self.assertEqual(backend.call_args.kwargs.get("bypass_apc_cache", False), bypass)
+
     def test_context_preflight_hands_processor_outputs_to_generation_once(self):
         worker = worker_stub()
         worker._ready.set()
@@ -499,6 +1079,89 @@ class ServingTests(unittest.TestCase):
             _, tokens = worker.generate("new prompt", images=images, args=args)
             tokens.close()
             self.assertEqual([p[0] for p in prepared], ["prompt", "old prompt", "new prompt"])
+
+    def test_chat_compaction_preprocessing_handoff_checks_exact_inputs(self):
+        worker = worker_stub()
+        worker._ready.set()
+        worker._load_error = worker.config = None
+        worker.model = SimpleNamespace(config=SimpleNamespace(model_type="qwen4"))
+        worker.processor = SimpleNamespace()
+        worker._tokenizer_lock = RLock()
+        worker._make_thinking_budget_criteria = lambda *args: None
+        first_images = ["data:image/png;base64,first"]
+        raw_inputs = {"input_ids": mx.array([[1, 2, 3]])}
+        admitted = []
+
+        def admit(request):
+            admitted.append(request.raw_inputs)
+            return GenerationContext(0, request.prompt_tokens)
+
+        worker._admit = admit
+        args = GenerationArguments(max_tokens=1, min_pixels=64)
+        prepared = {}
+        with (
+            patch("mlx_vlm.server.generation.prepare_inputs", return_value=raw_inputs) as process,
+            patch("mlx_vlm.server.generation.get_configured_context_limit", return_value=4),
+        ):
+            token = _chat_preprocessing.set(prepared)
+            try:
+                worker._cpu_preprocess("prompt", first_images, min_pixels=64)
+            finally:
+                _chat_preprocessing.reset(token)
+            for prompt, images, options in (
+                ("different", first_images, args),
+                ("prompt", ["data:image/png;base64,second"], args),
+                ("prompt", first_images, GenerationArguments(max_tokens=1, min_pixels=128)),
+            ):
+                self.assertFalse(worker._adopt_chat_preprocessing(prepared, prompt, images, None, None, options))
+            images = list(first_images)
+            self.assertTrue(worker._adopt_chat_preprocessing(prepared, "prompt", images, None, None, args))
+            worker.validate_context_budget("prompt", images=images, args=args)
+            _, tokens = worker.generate("prompt", images=images, args=args)
+            tokens.close()
+            process.assert_called_once()
+            self.assertIs(admitted[0], raw_inputs)
+            self.assertIsNone(args._preflight_inputs)
+
+    def test_ready_media_skips_speculative_coalescing(self):
+        worker = worker_stub()
+        media = SimpleNamespace(images=["image"], audio=None, videos=None)
+        worker.requests.put(media)
+        with patch.object(worker.requests, "get", wraps=worker.requests.get) as dequeue:
+            pending, stop = worker._collect_pending_requests(active=False, coalesce_s=5)
+        self.assertEqual((pending, stop), ([media], False))
+        second_call = dequeue.call_args_list[1]
+        self.assertEqual((second_call.args, second_call.kwargs), ((), {"block": False}))
+
+    def test_encoded_vision_key_avoids_tensor_hash_and_isolates_features(self):
+        worker = worker_stub()
+        worker.vision_cache = VisionFeatureCache()
+        calls = []
+
+        def embed(ids, pixels, *, vision_cache, _image_key, **kwargs):
+            self.assertNotIn("_apc_image_digest", kwargs)
+            features = vision_cache.get(_image_key)
+            if features is None:
+                calls.append(_image_key)
+                features = mx.ones((1, 1, 4))
+                vision_cache.put(_image_key, features)
+            return SimpleNamespace(to_dict=lambda: {"inputs_embeds": features})
+
+        worker.model = SimpleNamespace(get_input_embeddings=embed)
+        with patch.object(apc, "_tensor_content_hash", side_effect=AssertionError("pixels hashed")):
+            for digest in ("01" * 32, "01" * 32, "02" * 32):
+                inputs = {
+                    "input_ids": mx.array([[1]]),
+                    "pixel_values": mx.ones((1, 4)),
+                    "_apc_image_digest": digest,
+                }
+                worker._gpu_embed(inputs, ["image"])
+                self.assertNotEqual(apc.hash_image_payload(inputs["pixel_values"], processed_digest=digest), 0)
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(
+            apc.hash_image_payload(np.zeros((1, 4), dtype=np.float32)),
+            apc.hash_image_payload(np.zeros((2, 2), dtype=np.float32)),
+        )
 
     def test_vision_cache_hits_and_bypass_reported_in_usage_timings(self):
         worker = worker_stub()
@@ -855,6 +1518,70 @@ class ImageAccelerationTests(unittest.TestCase):
         image.save(buffer, format=format, exif=exif)
         return buffer.getvalue()
 
+    def test_encoded_digest_and_parallel_tokenization_match_serial_processing(self):
+        tokenize_started = Event()
+        decode_started = Event()
+        calls = []
+
+        class Tokenizer:
+            pad_token = "<pad>"
+
+            def __call__(self, text, **kwargs):
+                if not tokenize_started.is_set():
+                    self_test.assertTrue(decode_started.wait(2))
+                    tokenize_started.set()
+                calls.append(text)
+                ids = [1] * text[0].count("<|image_pad|>")
+                return {"input_ids": [ids], "attention_mask": [[1] * len(ids)]}
+
+        self_test = self
+        processor = Qwen3VLProcessor.__new__(Qwen3VLProcessor)
+        processor.tokenizer = Tokenizer()
+        processor.image_token = "<|image_pad|>"
+        processor.vision_start_token = "<|vision_start|>"
+        processor.vision_end_token = "<|vision_end|>"
+        processor.image_processor = Qwen3VLImageProcessor()
+        payload = self.image_bytes(orientation=6)
+        uri = "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+
+        def prepare_encoded_image(encoded, config, resolve_size):
+            decode_started.set()
+            self.assertTrue(tokenize_started.wait(2))
+            with Image.open(BytesIO(encoded)) as image:
+                oriented = ImageOps.exif_transpose(image)
+                h, w = resolve_size(oriented.height, oriented.width)
+            patch, _, temporal = config[:3]
+            grid = (1, h // patch, w // patch)
+            pixels = mx.zeros((grid[1] * grid[2], 3 * temporal * patch**2))
+            mx.eval(pixels)
+            return pixels, grid
+
+        def prepare(images, *, digest=True, **kwargs):
+            return prepare_inputs(
+                processor, images=images, prompts=processor.image_token * len(images),
+                _return_image_digest=digest, **kwargs,
+            )
+
+        with (
+            patch.object(macos_image_accel, "available", return_value=True),
+            patch.object(macos_image_accel, "prepare_encoded_image", side_effect=prepare_encoded_image),
+        ):
+            parallel = prepare([uri])
+            self.assertEqual(len(calls), 2)  # PNG EXIF corrected against the decoded grid.
+            serial = prepare([uri], digest=False)
+            for name in ("input_ids", "pixel_values", "image_grid_thw"):
+                self.assertTrue(mx.array_equal(parallel[name], serial[name]).item())
+            self.assertNotIn("_apc_image_digest", serial)
+            digest = parallel["_apc_image_digest"]
+            self.assertEqual(digest, prepare([BytesIO(payload)])["_apc_image_digest"])
+            changed = self.image_bytes(orientation=1)
+            self.assertNotEqual(digest, prepare([BytesIO(changed)])["_apc_image_digest"])
+            self.assertNotEqual(digest, prepare([uri], min_pixels=16384)["_apc_image_digest"])
+            self.assertNotEqual(
+                prepare([uri, BytesIO(changed)])["_apc_image_digest"],
+                prepare([BytesIO(changed), uri])["_apc_image_digest"],
+            )
+
     @unittest.skipUnless(sys.platform == "darwin", "requires ImageIO")
     def test_native_png_preserves_rgb_and_exif_orientation(self):
         payload = self.image_bytes(orientation=7)
@@ -1144,8 +1871,10 @@ class AndariumBenchmarkTests(unittest.TestCase):
         self.assertEqual(reports["uncached"]["output_text"], output)
         self.assertEqual(reports["uncached"]["output_sha256"], output_digest)
         (warmup, warmup_headers), (normal, normal_headers) = requests
-        self.assertEqual([warmup["max_tokens"], normal["max_tokens"]], [16, 128])
+        self.assertEqual([warmup["max_tokens"], normal["max_tokens"]], [48, 128])
         self.assertNotEqual(warmup_headers["x-apc-tenant"], normal_headers["x-apc-tenant"])
+        self.assertEqual(warmup_headers["x-apc-cache"], "bypass")
+        self.assertNotIn("x-apc-cache", normal_headers)
         self.assertEqual(normal_headers["x-vision-cache"], "bypass")
         warm_content = warmup["messages"][0]["content"]
         normal_content = normal["messages"][0]["content"]
@@ -1187,7 +1916,9 @@ class AndariumBenchmarkTests(unittest.TestCase):
         skip = ["--skip-output-digest-check"]
         self.assertEqual(set(run([*skip, "--warmup-only"])[1]), {"warmup"})
         self.assertEqual(set(run([*skip, "--no-warmup"])[1]), {"uncached"})
-        self.assertEqual(set(run([*skip, "--include-apc-warm"])[1]), {"warmup", "uncached", "warm"})
+        _, all_reports, _, all_requests = run([*skip, "--include-apc-warm"])
+        self.assertEqual(set(all_reports), {"warmup", "uncached", "warm"})
+        self.assertNotIn("x-apc-cache", all_requests[-1][1])
         self.assertEqual(run(skip, cached_tokens=1)[0], 1)
         self.assertEqual(run(skip, vision_cache_hits=1)[0], 1)
         self.assertEqual(run(skip, vision_cache_hits=None)[0], 1)
@@ -1387,6 +2118,86 @@ class FP8Tests(unittest.TestCase):
         }}
         with self.assertRaisesRegex(ValueError, "Missing FP8 scale.*linear.weight"):
             transform_fp8_weights({"linear.weight": mx.zeros((128, 128), mx.uint8)}, config)
+
+
+class VisionCompiledSubgraphTests(unittest.TestCase):
+    def test_joint_rope_preserves_sdpa_inputs(self):
+        from mlx_vlm.models.qwen3_vl import vision
+
+        length, heads, width = 29, 2, 72
+        split_indices = [13]
+        freqs = mx.arange(length * (width // 2), dtype=mx.float32).reshape(
+            length, width // 2
+        ) / 64
+        tables = vision._rotary_tables(freqs)
+        sdpa = mx.fast.scaled_dot_product_attention
+
+        for dtype in (mx.float32, mx.bfloat16):
+            with self.subTest(dtype=dtype):
+                attention = vision.Attention(heads * width, heads)
+                attention.set_dtype(dtype)
+                x = mx.sin(mx.arange(length * heads * width, dtype=mx.float32))
+                x = x.reshape(length, heads * width).astype(dtype)
+                qkv = attention.qkv(x).reshape(length, 3, heads, width)
+                q, k, v = mx.split(qkv.transpose(1, 0, 2, 3), 3)
+                q = vision.apply_rotary_pos_emb_vision(q, freqs)
+                k = vision.apply_rotary_pos_emb_vision(k, freqs)
+                reference_splits = [
+                    mx.split(tensor.transpose(0, 2, 1, 3), split_indices, axis=2)
+                    for tensor in (q, k, v)
+                ]
+                with patch.object(
+                    mx.fast, "scaled_dot_product_attention", wraps=sdpa
+                ) as called:
+                    mx.eval(attention(x, split_indices, tables))
+                self.assertEqual(called.call_count, 2)
+                for call, reference in zip(called.call_args_list, zip(*reference_splits)):
+                    for actual, expected in zip(call.args, reference):
+                        self.assertEqual(actual.dtype, dtype)
+                        self.assertTrue(mx.array_equal(actual, expected).item())
+
+    def test_compiled_mlp_and_residual_norm_keep_dtype_and_current_weights(self):
+        import mlx.nn as nn
+
+        from mlx_vlm.models.qwen3_vl import vision
+
+        for dtype in (mx.float32, mx.bfloat16):
+            mlp = vision.MLP(64, 96)
+            mlp.set_dtype(dtype)
+            norm = nn.LayerNorm(64, eps=1e-6)
+            norm.set_dtype(dtype)
+            for length in (7, 11):
+                with self.subTest(dtype=dtype, length=length):
+                    x = mx.cos(mx.arange(length * 64, dtype=mx.float32))
+                    x = x.reshape(length, 64).astype(dtype)
+                    attended = x * 0.25
+                    residual, normalized = vision._residual_and_layer_norm(
+                        x, attended, norm.weight, norm.bias, norm.eps
+                    )
+                    self.assertTrue(mx.array_equal(residual, x + attended).item())
+                    self.assertTrue(mx.array_equal(normalized, norm(x + attended)).item())
+                    # Exercise the same compiled shape again after a weight update.
+                    before = mlp(normalized)
+                    mlp.linear_fc2.bias = mlp.linear_fc2.bias + 2
+                    after = mlp(normalized)
+                    expected = mlp.linear_fc2(mlp.act_fn(mlp.linear_fc1(normalized)))
+                    self.assertEqual(after.dtype, dtype)
+                    self.assertTrue(mx.array_equal(after, expected).item())
+                    self.assertFalse(mx.array_equal(after, before).item())
+
+    def test_vision_mlp_preserves_quantized_projection_dispatch(self):
+        import mlx.nn as nn
+
+        from mlx_vlm.models.qwen3_vl import vision
+
+        mlp = vision.MLP(64, 96)
+        nn.quantize(mlp, group_size=32, bits=4)
+        x = mx.ones((11, 64), dtype=mx.float32)
+        with patch.object(vision, "_dense_tanh_mlp") as dense:
+            actual = mlp(x)
+        dense.assert_not_called()
+        expected = mlp.linear_fc2(mlp.act_fn(mlp.linear_fc1(x)))
+        self.assertTrue(mx.array_equal(actual, expected).item())
 
 
 if __name__ == "__main__":

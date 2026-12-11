@@ -1992,6 +1992,59 @@ def test_blocks_and_statistics(managers):
     assert manager.lookup_prefix(tokens) == ([], 0)
 
 
+@parametrize("blocks", [1, 2])
+def test_clear_preserves_active_block_until_late_release(managers, blocks):
+    manager = managers(blocks=blocks, budget=4096)
+    tokens = list(range(manager.block_size))
+    stored = store_blocks(manager, tokens)
+    (block,) = stored
+    matched, length = manager.lookup_prefix(tokens)
+    assert length == len(tokens) and matched[0] is block
+    keys, values = block.keys, block.values
+    resident = manager.resident_bytes()
+
+    manager.clear()
+    manager.clear()
+    assert manager.lookup_prefix(tokens) == ([], 0)
+    assert block.ref_cnt == 2
+    assert block.keys is keys and block.values is values
+    assert manager.resident_bytes() == resident
+
+    replacement = store_blocks(manager, tokens)
+    assert len(replacement) == blocks - 1
+    if replacement:
+        assert replacement[0] is not block
+        assert replacement[0].block_hash == block.block_hash
+    assert manager._free_head is manager._free_tail is None
+
+    manager.release(stored)
+    assert block.ref_cnt == 1 and block.keys is keys
+    assert manager._free_head is None
+    manager.release(matched)
+    manager.release(matched)
+    assert block.ref_cnt == 0 and block.keys is None
+    assert manager._free_head is manager._free_tail is block
+    assert block.prev is block.next is None
+
+    if replacement:
+        reacquired, length = manager.lookup_prefix(tokens)
+        assert length == len(tokens) and reacquired[0] is replacement[0]
+        manager.release(reacquired)
+    else:
+        replacement = store_blocks(manager, tokens)
+        assert len(replacement) == 1 and replacement[0] is block
+    manager.release(replacement)
+
+    previous, current = None, manager._free_head
+    seen = set()
+    for _ in range(blocks):
+        assert current is not None and current.ref_cnt == 0
+        assert id(current) not in seen and current.prev is previous
+        seen.add(id(current))
+        previous, current = current, current.next
+    assert current is None and manager._free_tail is previous
+
+
 def test_layer_major_threshold(managers, monkeypatch):
     monkeypatch.setenv("APC_LAYER_MAJOR_MEMORY_MIN_TOKENS", "1")
     manager = managers(blocks=16)
@@ -3318,6 +3371,71 @@ def test_checkpoint_schedule(prefix_manager):
     assert coordinator.checkpoint_lengths(tokens, set()) == [74]
 
 
+def test_checkpoint_schedule_prunes_automatic_boundaries_near_final(prefix_manager):
+    manager = prefix_manager(exact_cache_min_tokens=1)
+    manager._exact_cache_max = 4
+    manager.checkpoint_interval_tokens = 2048
+    state = C.ArraysCache(1)
+    state[0] = mx.ones((1, 2))
+    coordinator = manager.coordinator(cache_model([state]))
+    tokens = list(range(43_984))
+    assert coordinator.checkpoint_lengths(tokens, set(), prefill_step_size=4096) == [
+        38_912, 43_983,
+    ]
+    assert coordinator.checkpoint_lengths(tokens, set(), prefill_step_size=5071) == [
+        38_912, 43_983,
+    ]
+    assert coordinator.checkpoint_lengths(
+        tokens, set(), prefill_step_size=4096, stable_prefix_len=42_000
+    ) == [38_912, 42_000, 43_983]
+    assert manager.store_exact_cache(tokens[:38_912], [state], extra_hash=7)
+    assert coordinator.checkpoint_lengths(
+        tokens, set(), prefill_step_size=4096, extra_hash=7
+    ) == [43_983]
+    assert coordinator.checkpoint_lengths(
+        tokens, set(), prefill_step_size=4096, extra_hash=8
+    ) == [38_912, 43_983]
+
+
+@parametrize("tier", ["memory", "disk"])
+def test_exact_clone_evaluates_before_background_disk_handoff(prefix_manager, monkeypatch, tier):
+    manager = prefix_manager(tier, exact_cache_min_tokens=1)
+    cache = C.ArraysCache(1)
+    cache[0] = mx.arange(8).reshape(1, 8)
+    tokens = [1, 2, 3]
+    events = []
+    sync_eval = mx.eval
+    async_eval = mx.async_eval
+
+    def evaluate(evaluator, name, *targets):
+        events.append(name)
+        return evaluator(*targets)
+
+    with monkeypatch.context() as m:
+        m.setattr(mx, "eval", partial(evaluate, sync_eval, "sync"))
+        m.setattr(mx, "async_eval", partial(evaluate, async_eval, "async"))
+        if manager.disk is not None:
+            disk_save = manager.disk.save_exact_cache
+
+            def save(*args, **kwargs):
+                assert events == ["sync"]
+                events.append("disk")
+                return disk_save(*args, **kwargs)
+
+            m.setattr(manager.disk, "save_exact_cache", save)
+        assert manager.store_exact_cache(tokens, [cache])
+        assert events == (["sync", "disk"] if manager.disk is not None else ["async"])
+
+    cache[0][...] = mx.zeros_like(cache[0])
+    if manager.disk is not None:
+        manager.disk.flush()
+        manager.close()
+        manager = prefix_manager(tier, exact_cache_min_tokens=1)
+    restored, length = manager.lookup_exact_cache(tokens + [4])
+    assert length == len(tokens)
+    assert restored[0][0].tolist() == [list(range(8))]
+
+
 def test_checkpoint_divergence_is_scoped_and_media_safe(prefix_manager):
     manager = prefix_manager()
     manager.checkpoint_interval_tokens = 16
@@ -3574,6 +3692,30 @@ def test_diffusion_suffix(prefix_manager, tier):
     assert generate(tokens[:9] + [13, 14])[-1].cached_tokens == 8
     assert sum(recorder.input_lengths) == 3
     assert recorder.input_lengths[-1] == 1
+
+
+def test_diffusion_bypass_keeps_cold_prefill_admission(memory_manager, monkeypatch):
+    from mlx_vlm.generate import stream_generate
+    from mlx_vlm.models.diffusion_gemma import Model, ModelConfig
+    from mlx_vlm.tests.test_diffusion_models import FakeProcessor, tiny_config_dict
+
+    model = Model(ModelConfig.from_dict(tiny_config_dict()))
+    manager = memory_manager(budget=1 << 20)
+    manager.exact_cache_min_tokens = 1
+    inputs = dict(input_ids=mx.array([list(range(2, 13))]), max_tokens=2, max_denoising_steps=1)
+    list(stream_generate(model, FakeProcessor(), "", apc_manager=manager, **inputs))
+    assert manager._exact_cache
+    manager.memory_reserve_bytes = 1
+    monkeypatch.setattr(manager, "_memory_headroom", lambda: 0 if manager._exact_cache else 1 << 40)
+    for op in ("lookup_exact_cache", "store_exact_cache", "store_kv_blocks"):
+        forbid(monkeypatch, manager, op)
+    result = list(stream_generate(
+        model, FakeProcessor(), "", apc_manager=manager, bypass_apc_cache=True, **inputs,
+    ))[-1]
+    assert result.cached_tokens == 0
+    assert manager.stats.memory_evictions > 0
+    assert not manager._exact_cache
+    assert not manager.memory_plan.lengths
 
 
 @parametrize("model_name", ["gemma4", "qwen3_5", "inkling2"])
@@ -4498,6 +4640,76 @@ def test_prefill_admission_is_authoritative_before_merge(memory_manager, monkeyp
     forbid(monkeypatch, P, "_merge_and_release_cache_rows")
     with pytest.raises(P.APCAdmissionError, match="merge"):
         coordinator.merge_rows([None, None], [0, 0])
+
+
+@parametrize("path", ["batch", "stream"])
+@parametrize("reject", [False, True])
+def test_bypass_prefill_keeps_admission_and_idle_eviction(memory_manager, monkeypatch, reject, path):
+    from mlx_vlm.generate import stream_generate
+    from mlx_vlm.tests.test_generate import MockConfig, MockProcessor
+
+    lm = language_model("qwen3_5")
+    manager = memory_manager(budget=1 << 26)
+    warm = list(range(1, 33))
+    lm(mx.array([warm]), cache=(warm_cache := lm.make_cache()))
+    assert manager.store_exact_cache(warm, warm_cache)
+    prompt_ids = warm + [33, 34, 35]
+    inputs = mx.array([prompt_ids])
+    processor = MockProcessor()
+    processor.tokenizer.stopping_criteria.eos_token_ids = []
+    options = dict(apc_manager=manager, bypass_apc_cache=True, prefill_step_size=8)
+    observe = Mock(wraps=manager.memory_plan.observe_cache)
+    monkeypatch.setattr(manager.memory_plan, "observe_cache", observe)
+    manager.memory_reserve_bytes = 1
+    monkeypatch.setattr(
+        manager, "_memory_headroom",
+        lambda: 0 if reject or manager._exact_cache else 1 << 40,
+    )
+    for op in ("lookup_exact_cache", "store_exact_cache", "store_kv_blocks", "checkpoint_prefix_length"):
+        forbid(monkeypatch, manager, op)
+
+    def generate():
+        if path == "stream":
+            model = NS(
+                config=MockConfig(), language_model=lm,
+                get_input_embeddings=lambda ids, *a, **kw: InputEmbeddingsFeatures(
+                    inputs_embeds=embeddings(lm, ids)
+                ),
+            )
+            yield from stream_generate(
+                model, processor, "", input_ids=inputs, pixel_values=None, mask=None,
+                prompt_cache=lm.make_cache(), max_tokens=1, **options,
+            )
+            return
+        gen = BatchGenerator(lm, processor, manage_wired_limit=False, **options)
+        gen.insert(
+            [prompt_ids], max_tokens=1,
+            prompt_kwargs=[{"inputs_embeds": embeddings(lm, inputs)}],
+        )
+        try:
+            for _ in range(10):
+                progress, responses = gen.next()
+                assert all(row.cached_tokens == 0 for row in progress)
+                if responses:
+                    yield from responses
+                    return
+            pytest.fail("bypassed prefill never reached decode")
+        finally:
+            gen.close()
+
+    if reject:
+        with pytest.raises(P.APCAdmissionError, match="prefill memory budget"):
+            list(generate())
+        observe.assert_not_called()
+    else:
+        responses = list(generate())
+        assert responses
+        if path == "stream":
+            assert all(response.cached_tokens == 0 for response in responses)
+        observe.assert_called()
+    assert manager.stats.memory_evictions == 1
+    assert not manager.memory_plan.lengths
+    assert not manager._exact_cache
 
 
 @parametrize("model_name", ["lfm2", "qwen3_5"])

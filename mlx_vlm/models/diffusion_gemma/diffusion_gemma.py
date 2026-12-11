@@ -122,6 +122,11 @@ class Model(nn.Module):
     def make_cache(self, max_size=None):
         return self.model.encoder.make_cache(max_size=max_size)
 
+    def diffusion_prefill_cache_memory(self, caches, prompt_length, prefill_step_size):
+        return self.model.encoder.prefill_cache_memory(
+            caches, prompt_length, prefill_step_size
+        )
+
     def chunked_prefill_policy(
         self,
         *,
@@ -294,7 +299,8 @@ class Model(nn.Module):
             prefill_step_size=kwargs.pop("prefill_step_size", None),
             decoder_input_ids=kwargs.pop("decoder_input_ids", None),
             apc_manager=kwargs.pop("_apc_manager", None),
-            apc_extra_hash=kwargs.pop("_apc_semantic_hash", 0),
+            apc_extra_hash=kwargs.pop("_apc_semantic_hash", None),
+            bypass_apc_cache=kwargs.pop("_apc_bypass_cache", False),
             rng=kwargs.pop("_rng", None),
         )
 

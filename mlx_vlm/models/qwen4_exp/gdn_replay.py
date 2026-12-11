@@ -1,4 +1,4 @@
-"""Bounded FP32 GDN checkpoint and compact transition history for MTP-3."""
+"""Bounded FP32 GDN checkpoint and compact speculative transition history."""
 
 import os
 from functools import lru_cache
@@ -10,8 +10,10 @@ VERIFY_TOKENS = 4
 DEFAULT_WINDOW = 32
 _PROJECTED_SHAPE = (16, 32, 128, 128)
 # Leave room in Metal's 31 buffer slots for the checkpoint, chunk ends,
-# five verifier inputs, optional mask, and three outputs.
+# five verifier inputs, optional mask, and three outputs. A fused norm adds
+# three bindings to the projected kernel, so it uses the smaller buckets.
 _MAX_HISTORY_CHUNKS = 20
+_MAX_GATED_HISTORY_CHUNKS = 16
 _HISTORY_BINDINGS = (1, 2, 4, 8, 12, 16, _MAX_HISTORY_CHUNKS)
 
 
@@ -30,12 +32,15 @@ def supports_replay(q, k, v, g, beta, mask):
     return (
         mx.default_device() == mx.gpu
         and mx.metal.is_available()
+        and 1 <= q.shape[1] <= VERIFY_TOKENS
+        and q.shape == k.shape
+        and q.shape[:2] == v.shape[:2]
         and q.dtype == k.dtype == v.dtype
         and k.dtype in (mx.bfloat16, mx.float16)
         and dk % 32 == 0
         and dv % 4 == 0
         and hv % hk == 0
-        and g.ndim == beta.ndim == 3
+        and g.shape == beta.shape == v.shape[:3]
         and (mask is None or mask.shape == q.shape[:2])
     )
 
@@ -123,25 +128,27 @@ def _history_inputs(chunks):
     return ["ends", *(f"chunk_{i}" for i in range(chunks))] if chunks else []
 
 
-def _history_source(chunks, capacity, batched):
-    """Build one threadgroup-local record address per committed token."""
-    if not chunks:
-        return ""
-    batch_offset = "size_t(b) * 4 * words + " if batched else ""
-    choices = []
+def _history_address(chunks, batched):
+    """Map a committed token to its chunk and physical batch stride."""
+    addresses = []
     for i in range(chunks):
         begin = f"ends[{i - 1}]" if i else "0"
-        choices.append(
-            f"if (record_id < ends[{i}]) {{\n"
-            f"    records[record_id] = chunk_{i} + "
-            f"({batch_offset}(record_id - {begin}) * words);\n"
-            "}\n"
-        )
+        batch_offset = f"size_t(b) * ends[{chunks + i}] + " if batched else ""
+        address = f"chunk_{i} + ({batch_offset}record_id - {begin}) * words"
+        if i + 1 < chunks:
+            address = f"record_id < ends[{i}] ? {address}"
+        addresses.append(address)
+    # The final branch is unconditional once callers guard the total length.
+    return " : ".join(addresses)
+
+
+def _history_source(chunks, capacity, batched):
+    """Build one threadgroup-local record address per committed token."""
     return f"""
         const uint h = ends[{chunks - 1}];
         device const uint* threadgroup records[{capacity}];
         const uint record_id = thread_index_in_threadgroup;
-        {" else ".join(choices)}
+        if (record_id < h) records[record_id] = {_history_address(chunks, batched)};
         threadgroup_barrier(mem_flags::mem_threadgroup);
     """
 
@@ -154,15 +161,19 @@ def _kernel(verify, flush, masked, chunks, staged, batched=False):
         uint lane = thread_index_in_simdgroup;
         uint row = thread_position_in_grid.y;
         uint hv = thread_position_in_grid.z % Hv;
-        uint hk = hv / (Hv / Hk);
         constexpr uint N = Dk / 32;
-        constexpr uint words = (Hk * Dk / 2 + Hv * Dv + 2 * Hv + 3) & ~3u;
     """
+    if chunks or verify:
+        source += r"""
+            uint hk = hv / (Hv / Hk);
+            constexpr uint words = (Hk * Dk / 2 + Hv * Dv + 2 * Hv + 3) & ~3u;
+        """
     source += (
         "uint b = thread_position_in_grid.z / Hv;\n"
         if batched else "constexpr uint b = 0;\n"
     )
-    source += _history_source(chunks, 32 if staged else chunks * VERIFY_TOKENS, batched)
+    if staged:
+        source += _history_source(chunks, 32, batched)
     source += r"""
         size_t offset = ((size_t(b) * Hv + hv) * Dv + row) * Dk + lane * N;
         float s[N];
@@ -204,11 +215,14 @@ def _kernel(verify, flush, masked, chunks, staged, batched=False):
             s[0] = state.x; s[1] = state.y; s[2] = state.z; s[3] = state.w;
         """
     elif chunks:
-        source += r"""
-            for (uint i = 0; i < h; ++i) {
+        # The generic kernel also handles windows larger than its staged
+        # history capacity. Resolve the record directly without a TG table.
+        source += f"""
+            for (uint record_id = 0; record_id < ends[{chunks - 1}]; ++record_id) {{
+                device const uint* record = {_history_address(chunks, batched)};
                 replay_transition<InT, Hk, Hv, Dk, Dv>(
-                    s, records[i], hk, hv, row, lane);
-            }
+                    s, record, hk, hv, row, lane);
+            }}
         """
     if flush:
         source += r"""
@@ -222,17 +236,19 @@ def _kernel(verify, flush, masked, chunks, staged, batched=False):
         if masked:
             inputs.append("mask")
         outputs += ["y", "new_records"]
-        for t in range(VERIFY_TOKENS):
-            valid = f"mask[b * {VERIFY_TOKENS} + {t}]" if masked else "true"
-            source += f"""
-                size_t step{t} = size_t(b) * {VERIFY_TOKENS} + {t};
+        valid = "mask[step]" if masked else "true"
+        source += f"""
+            #pragma unroll
+            for (uint t = 0; t < TOKENS; ++t) {{
+                size_t step = size_t(b) * TOKENS + t;
                 verify_transition<InT, Hk, Hv, Dk, Dv>(
-                    s, q + (step{t} * Hk + hk) * Dk, k + (step{t} * Hk + hk) * Dk,
-                    v + (step{t} * Hv + hv) * Dv, float(g[step{t} * Hv + hv]),
-                    float(beta[step{t} * Hv + hv]), {valid},
-                    y + (step{t} * Hv + hv) * Dv, new_records + step{t} * words,
+                    s, q + (step * Hk + hk) * Dk, k + (step * Hk + hk) * Dk,
+                    v + (step * Hv + hv) * Dv, float(g[step * Hv + hv]),
+                    float(beta[step * Hv + hv]), {valid},
+                    y + (step * Hv + hv) * Dv, new_records + step * words,
                     hk, hv, row, lane);
-            """
+            }}
+        """
     return mx.fast.metal_kernel(
         name=(
             f"qwen4_gdn_replay_{int(verify)}{int(flush)}{int(masked)}"
@@ -245,12 +261,42 @@ def _kernel(verify, flush, masked, chunks, staged, batched=False):
     )
 
 
+_GATED_EPILOGUE = r"""
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < TOKENS) {
+        // One SIMD group covers all 128 value channels of a token/head.
+        // The recurrence rounds to InT before RMSNorm, just as y's store did.
+        float4 values;
+        float squares = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            values[i] = projected[(d + i) * 8 + 4 + sg];
+            squares += values[i] * values[i];
+        }
+        squares = simd_sum(squares);
+        float total = simd_sum(lane == 0 ? squares : 0.0f);
+        float inverse = metal::precise::rsqrt(total / D + norm_eps);
+        size_t out = value_base + sg * Hv * D + d;
+        vec<InT, 4> packed;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            float normalized = float(NormT(values[i] * inverse) * NormT(norm_weight[d + i]));
+            float gate = float(z[out + i]);
+            float p = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+            float sigmoid = gate < 0 ? p : 1 - p;
+            packed[i] = InT(normalized * (SIGMOID ? sigmoid : gate * sigmoid));
+        }
+        *reinterpret_cast<device packed_vec<InT, 4>*>(y + out) = packed_vec<InT, 4>(packed);
+    }
+"""
+
+
 @lru_cache(maxsize=None)
-def _projected_kernel(masked, chunks, batched=False):
+def _projected_kernel(masked, chunks, batched=False, gated=False):
     # ReplaySSM Eqs. 9–11. Each threadgroup shares decay-weighted Gram
     # matrices across 64 value rows. The solve uses eight projections
-    # (four keys and four queries) and four causal corrections.
-    valid = "mask[b * 4 + (t)]" if masked else "true"
+    # (up to four keys and four queries) and one causal correction per token.
+    valid = "mask[b * TOKENS + (t)]" if masked else "true"
     source = f"#define GDN_VALID(t) {valid}\n"
     source += (
         "const uint b = threadgroup_position_in_grid.z / 32;\n"
@@ -273,11 +319,11 @@ def _projected_kernel(masked, chunks, batched=False):
     uint hk = hv / 2;
     uint t = sg % 4;
     uint d = lane * 4;
-    const size_t key_base = size_t(b) * 4 * Hk * D + hk * D + d;
-    const size_t value_base = size_t(b) * 4 * Hv * D + hv * D;
-    const size_t gate_base = size_t(b) * 4 * Hv + hv;
+    const size_t key_base = size_t(b) * TOKENS * Hk * D + hk * D + d;
+    const size_t value_base = size_t(b) * TOKENS * Hv * D + hv * D;
+    const size_t gate_base = size_t(b) * TOKENS * Hv + hv;
     const size_t offset = key_base + t * Hk * D;
-    auto next = new_records + size_t(b) * 4 * words;
+    auto next = new_records + size_t(b) * TOKENS * words;
     """
     source += _history_source(chunks, "cap", batched) if chunks else "constexpr uint h = 0;\n"
     source += r"""
@@ -287,9 +333,12 @@ def _projected_kernel(masked, chunks, batched=False):
     threadgroup float packed_u[tile * cap];
     threadgroup float projected[tile * 8];
 
-    auto p = sg < 4 ? k : q;
-    float4 p_value = float4(vec<InT, 4>(
-        *reinterpret_cast<device const packed_vec<InT, 4>*>(p + offset)));
+    float4 p_value(0.0f);
+    if (t < TOKENS) {
+        auto p = sg < 4 ? k : q;
+        p_value = float4(vec<InT, 4>(
+            *reinterpret_cast<device const packed_vec<InT, 4>*>(p + offset)));
+    }
 
     """ + (r"""
     uint padded_h = (h + 7) & ~7u;
@@ -302,14 +351,14 @@ def _projected_kernel(masked, chunks, batched=False):
     }
     """ if chunks else "") + r"""
 
-    if (row_base == 0) {
+    if (row_base == 0 && sg < TOKENS) {
         uint index = hk * (D / 2) + lane * 2;
-        if (sg < 4 && (hv % 2) == 0) {
+        if ((hv % 2) == 0) {
             auto src = reinterpret_cast<device const packed_ushort4*>(k + offset);
             auto dst = reinterpret_cast<device uint2*>(next + t * words + index);
             *dst = GDN_VALID(t) ? as_type<uint2>(ushort4(*src)) : uint2(0);
         }
-        if (lane == 0 && sg < 4) {
+        if (lane == 0) {
             auto out = next + t * words + G;
             bool valid = GDN_VALID(t);
             out[hv] = as_type<uint>(valid ? float(g[gate_base + t * Hv]) : 1.0f);
@@ -319,24 +368,30 @@ def _projected_kernel(masked, chunks, batched=False):
     // Walk backwards to form the decay from each correction to t.
     // The residual decay scales the checkpoint projection.
     float decay = 1.0f;
-    for (int j = int(t); j >= 0; --j) {
-        if (GDN_VALID(j)) {
-            auto p_key = reinterpret_cast<device const packed_vec<InT, 4>*>(k + key_base + j * Hk * D);
-            float dot_v = simd_sum(dot(float4(vec<InT, 4>(*p_key)), p_value));
-            if (lane == 0) draft_terms[j * 8 + sg] = dot_v * decay;
-            decay *= float(g[gate_base + j * Hv]);
-        } else if (lane == 0) {
-            draft_terms[j * 8 + sg] = 0.0f;
+    if (t < TOKENS) {
+        for (int j = int(t); j >= 0; --j) {
+            if (GDN_VALID(j)) {
+                auto p_key = reinterpret_cast<device const packed_vec<InT, 4>*>(k + key_base + j * Hk * D);
+                float dot_v = simd_sum(dot(float4(vec<InT, 4>(*p_key)), p_value));
+                if (lane == 0) draft_terms[j * 8 + sg] = dot_v * decay;
+                decay *= float(g[gate_base + j * Hv]);
+            } else if (lane == 0) {
+                draft_terms[j * 8 + sg] = 0.0f;
+            }
         }
     }
 
     """ + (r"""
     for (int j = int(h) - 1; j >= 0; --j) {
-        auto rec = records[j];
-        auto key = reinterpret_cast<device const vec<InT,4>*>(rec + hk * (D / 2) + lane * 2);
-        float gram = simd_sum(dot(float4(*key), p_value));
-        if (lane == 0) previous_terms[j * 8 + sg] = gram * decay;
-        decay *= as_type<float>(rec[G + hv]);
+        float term = 0.0f;
+        if (t < TOKENS) {
+            auto rec = records[j];
+            auto key = reinterpret_cast<device const vec<InT,4>*>(rec + hk * (D / 2) + lane * 2);
+            float gram = simd_sum(dot(float4(*key), p_value));
+            term = gram * decay;
+            decay *= as_type<float>(rec[G + hv]);
+        }
+        if (lane == 0) previous_terms[j * 8 + sg] = term;
     }
     for (uint j = h + lane; j < padded_h; j += 32) previous_terms[j * 8 + sg] = 0.0f;
     """ if chunks else "") + r"""
@@ -344,31 +399,35 @@ def _projected_kernel(masked, chunks, batched=False):
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // [S_ckpt | U_committed] times the joined 8-column projection.
-    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
-    auto state = checkpoint + ((size_t(b) * Hv + hv) * D + row_base + sg * 8) * D;
     #pragma unroll
-    for (uint col = 0; col < D; col += 8) {
-        simdgroup_float8x8 lhs, rhs;
-        simdgroup_load(lhs, state + col, D);
-        simdgroup_load(rhs, projection + col * 8, 8);
-        simdgroup_multiply_accumulate(acc, lhs, rhs, acc);
+    for (uint tile_row = 0; tile_row < tile; tile_row += 64) {
+        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        uint value_row = sg * 8 + tile_row;
+        auto state = checkpoint + ((size_t(b) * Hv + hv) * D + row_base + value_row) * D;
+        #pragma unroll
+        for (uint col = 0; col < D; col += 8) {
+            simdgroup_float8x8 lhs, rhs;
+            simdgroup_load(lhs, state + col, D);
+            simdgroup_load(rhs, projection + col * 8, 8);
+            simdgroup_multiply_accumulate(acc, lhs, rhs, acc);
+        }
+        for (uint j = 0; j < h; j += 8) {
+            simdgroup_float8x8 lhs, rhs;
+            simdgroup_load(lhs, packed_u + j * tile + value_row, tile, ulong2(0), true);
+            simdgroup_load(rhs, previous_terms + j * 8, 8);
+            simdgroup_multiply_accumulate(acc, lhs, rhs, acc);
+        }
+        simdgroup_store(acc, projected + value_row * 8, 8);
     }
-    for (uint j = 0; j < h; j += 8) {
-        simdgroup_float8x8 lhs, rhs;
-        simdgroup_load(lhs, packed_u + j * tile + sg * 8, tile, ulong2(0), true);
-        simdgroup_load(rhs, previous_terms + j * 8, 8);
-        simdgroup_multiply_accumulate(acc, lhs, rhs, acc);
-    }
-    simdgroup_store(acc, projected + sg * 8 * 8, 8);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Four causal substitutions produce draft corrections and outputs.
+    // Causal substitutions produce draft corrections and outputs.
     if (tid < tile) {
         auto pp = projected + tid * 8;
         uint row = row_base + tid;
-        float corrections[4];
+        float4 corrections(0.0f);
         #pragma unroll
-        for (uint s = 0; s < 4; ++s) {
+        for (uint s = 0; s < TOKENS; ++s) {
             if (GDN_VALID(s)) {
                 size_t vo = value_base + s * Hv * D + row;
                 float mem = pp[s];
@@ -380,17 +439,22 @@ def _projected_kernel(masked, chunks, batched=False):
                 }
                 float u = (float(v[vo]) - mem) * float(beta[gate_base + s * Hv]);
                 corrections[s] = u;
-                y[vo] = InT(fma(u, draft_terms[s * 8 + 4 + s], out));
+                GDN_OUTPUT = InT(fma(u, draft_terms[s * 8 + 4 + s], out));
             } else {
                 corrections[s] = 0.0f;
-                y[value_base + s * Hv * D + row] = InT(0);
+                GDN_OUTPUT = InT(0);
             }
             next[s * words + U + hv * D + row] = as_type<uint>(corrections[s]);
         }
     }
     """
+    if gated:
+        source = source.replace("constexpr uint tile = 64;", "constexpr uint tile = D;")
+        source = source.replace("GDN_OUTPUT", "pp[4 + s]") + _GATED_EPILOGUE
+    else:
+        source = source.replace("GDN_OUTPUT", "y[value_base + s * Hv * D + row]")
     return mx.fast.metal_kernel(
-        name=f"qwen4_gdn_projected_{int(masked)}_{chunks}_{int(batched)}",
+        name=f"qwen4_gdn_projected_{int(masked)}_{chunks}_{int(batched)}_{int(gated)}",
         input_names=[
             "checkpoint",
             *_history_inputs(chunks),
@@ -400,6 +464,7 @@ def _projected_kernel(masked, chunks, batched=False):
             "g",
             "beta",
             *(["mask"] if masked else []),
+            *(["z", "norm_weight", "norm_eps"] if gated else []),
         ],
         output_names=["y", "new_records"],
         header="#include <metal_simdgroup_matrix>\n",
@@ -407,15 +472,17 @@ def _projected_kernel(masked, chunks, batched=False):
     )
 
 
-def _run_replay(checkpoint, records, input_dtype, hk, flush, verify=(), mask=None):
-    # Highly rejected rounds can exhaust Metal's direct buffer slots before
-    # the token window fills. Fold older chunks into an intermediate B0 while
-    # preserving the committed history and cursor for rollback.
-    while len(records) > _MAX_HISTORY_CHUNKS:
-        (checkpoint,) = _run_replay(
-            checkpoint, records[:_MAX_HISTORY_CHUNKS], input_dtype, hk, flush=True
-        )
-        records = records[_MAX_HISTORY_CHUNKS:]
+def _pack_records(records, max_chunks):
+    # Short rounds can fill the binding slots before the replay window fills.
+    # Compact only accepted B1 records and leave B0 unchanged.
+    if len(records) <= max_chunks:
+        return records
+    packed = mx.concatenate([array[..., :keep, :] for array, keep in records], axis=-2)
+    return ((packed, packed.shape[-2]),)
+
+
+def _run_replay(checkpoint, records, input_dtype, hk, flush, verify=(), mask=None, gate_norm=None):
+    records = _pack_records(records, _MAX_HISTORY_CHUNKS)
 
     batch, hv, dv, dk = checkpoint.shape
     ends = tuple(accumulate(keep for _, keep in records))
@@ -425,7 +492,13 @@ def _run_replay(checkpoint, records, input_dtype, hk, flush, verify=(), mask=Non
     if records:
         chunks = next(n for n in _HISTORY_BINDINGS if n >= len(records))
         pad = chunks - len(records)
-        inputs.append(mx.array(ends + (h,) * pad, dtype=mx.uint32))
+        metadata = ends + (h,) * pad
+        if batch > 1:
+            # The accepted count can differ from the width of the source
+            # round. The latter determines the physical B stride.
+            widths = tuple(array.shape[-2] for array, _ in records)
+            metadata += widths + (widths[-1],) * pad
+        inputs.append(mx.array(metadata, dtype=mx.uint32))
         inputs.extend(array for array, _ in records)
         inputs.extend([records[-1][0]] * pad)
     inputs.extend(verify)
@@ -433,39 +506,56 @@ def _run_replay(checkpoint, records, input_dtype, hk, flush, verify=(), mask=Non
         inputs.append(mask)
     shapes = [checkpoint.shape] if flush else []
     dtypes = [mx.float32] if flush else []
+    tokens = verify[0].shape[1] if verify else 0
     if verify:
         words = (hk * dk // 2 + hv * dv + 2 * hv + 3) & ~3
-        record_shape = (VERIFY_TOKENS, words)
+        record_shape = (tokens, words)
         if batch > 1:
             record_shape = (batch, *record_shape)
-        shapes += [(batch, VERIFY_TOKENS, hv, dv), record_shape]
+        shapes += [(batch, tokens, hv, dv), record_shape]
         dtypes += [input_dtype, mx.uint32]
-    if verify and not flush and h <= 32 and (hk, hv, dk, dv) == _PROJECTED_SHAPE:
-        return _projected_kernel(mask is not None, chunks, batch > 1)(
+    projected = verify and not flush and h <= 32 and (hk, hv, dk, dv) == _PROJECTED_SHAPE
+    gated = projected and gate_norm is not None and chunks <= _MAX_GATED_HISTORY_CHUNKS
+    if projected:
+        template = [("InT", input_dtype), ("TOKENS", tokens)]
+        if gated:
+            gate, norm = gate_norm
+            inputs.extend((gate, norm.weight, norm.eps))
+            template += [
+                ("NormT", mx.result_type(verify[2], norm.weight)),
+                ("SIGMOID", norm.activation == "sigmoid"),
+            ]
+        outputs = _projected_kernel(mask is not None, chunks, batch > 1, gated)(
             inputs=inputs,
-            template=[("InT", input_dtype)],
-            grid=(256, 2, batch * hv),
+            template=template,
+            grid=(256, 1 if gated else 2, batch * hv),
             threadgroup=(256, 1, 1),
             output_shapes=shapes,
             output_dtypes=dtypes,
         )
-    rows = 16 if dv % 16 == 0 else 4
-    staged = 5 <= h <= 32 and dk == 128
-    return _kernel(bool(verify), flush, mask is not None, chunks, staged, batch > 1)(
-        inputs=inputs,
-        template=[
-            ("InT", input_dtype),
-            ("Hk", hk),
-            ("Hv", hv),
-            ("Dk", dk),
-            ("Dv", dv),
-            ("ROWS", rows),
-        ],
-        grid=(32, dv, batch * hv),
-        threadgroup=(32, rows, 1),
-        output_shapes=shapes,
-        output_dtypes=dtypes,
-    )
+    else:
+        rows = 16 if dv % 16 == 0 else 4
+        staged = 5 <= h <= 32 and dk == 128
+        outputs = _kernel(bool(verify), flush, mask is not None, chunks, staged, batch > 1)(
+            inputs=inputs,
+            template=[
+                ("InT", input_dtype),
+                ("TOKENS", tokens),
+                ("Hk", hk),
+                ("Hv", hv),
+                ("Dk", dk),
+                ("Dv", dv),
+                ("ROWS", rows),
+            ],
+            grid=(32, dv, batch * hv),
+            threadgroup=(32, rows, 1),
+            output_shapes=shapes,
+            output_dtypes=dtypes,
+        )
+    if gate_norm is not None and not gated:
+        gate, norm = gate_norm
+        outputs[int(flush)] = norm(outputs[int(flush)], gate)
+    return outputs
 
 
 class _ReplayRow:
@@ -480,16 +570,16 @@ class _ReplayRow:
         self.input_dtype = None
         self.key_heads = None
 
-    def _run(self, records, flush, verify=(), mask=None):
+    def _run(self, records, flush, verify=(), mask=None, gate_norm=None):
         return _run_replay(
-            self.checkpoint, records, self.input_dtype, self.key_heads, flush, verify, mask
+            self.checkpoint, records, self.input_dtype, self.key_heads, flush, verify, mask, gate_norm
         )
 
-    def verify(self, window, inputs, mask):
+    def verify(self, window, inputs, mask, gate_norm):
         self.input_dtype = inputs[0].dtype
         self.key_heads = inputs[0].shape[2]
-        flush = self.length + VERIFY_TOKENS > window
-        outputs = self._run(self.records, flush, inputs, mask)
+        flush = self.length + inputs[0].shape[1] > window
+        outputs = self._run(self.records, flush, inputs, mask, gate_norm)
         if flush:
             self.before_flush = (self.checkpoint, self.records, self.length)
             self.checkpoint, *outputs = outputs
@@ -511,7 +601,7 @@ class GDNReplay:
 
     A record packs activation-precision keys and FP32 corrections and gates.
     The correction already includes beta, which is also stored for inspection.
-    Each verify dispatch writes a fresh four-record B1 chunk. Commit appends
+    Each verify dispatch writes a fresh B1 chunk. Commit appends
     an accepted prefix by reference, and abort discards the tentative chunk.
     """
 
@@ -584,13 +674,13 @@ class GDNReplay:
             and row.checkpoint.shape == (1, *v.shape[2:], q.shape[-1])
         )
 
-    def _verify_batch(self, inputs, mask, h):
+    def _verify_batch(self, inputs, mask, h, gate_norm):
         q = inputs[0]
         hk = q.shape[2]
         checkpoint = self._batched_checkpoint[0]
-        flush = h + VERIFY_TOKENS > self.window
+        flush = h + q.shape[1] > self.window
         outputs = _run_replay(
-            checkpoint, self._batched_records, q.dtype, hk, flush, inputs, mask
+            checkpoint, self._batched_records, q.dtype, hk, flush, inputs, mask, gate_norm
         )
         if flush:
             self._batched_flush, *outputs = outputs
@@ -606,12 +696,14 @@ class GDNReplay:
             row.pending = records[b]
         return output
 
-    def verify(self, q, k, v, g, beta, mask=None):
+    def verify(self, q, k, v, g, beta, mask=None, *, gate_norm=None):
         if self.pending:
             raise RuntimeError("Commit or abort the active GDN replay first.")
+        if not 1 <= q.shape[1] <= VERIFY_TOKENS:
+            raise ValueError("GDN replay verifies between one and four tokens.")
         inputs = (q, k, v, g, beta)
         if len(self._rows) == 1:
-            return self._rows[0].verify(self.window, inputs, mask)
+            return self._rows[0].verify(self.window, inputs, mask, gate_norm)
         try:
             h = self._rows[0].length
             if (
@@ -621,13 +713,14 @@ class GDNReplay:
             ):
                 # Both inputs already have a batch allocation. Keep ragged
                 # histories on the row path instead of copying B0 to join them.
-                return self._verify_batch(inputs, mask, h)
+                return self._verify_batch(inputs, mask, h, gate_norm)
             return self._join(
                 [
                     row.verify(
                         self.window,
                         tuple(array[b : b + 1] for array in inputs),
                         None if mask is None else mask[b : b + 1],
+                        None if gate_norm is None else (gate_norm[0][b : b + 1], gate_norm[1]),
                     )
                     for b, row in enumerate(self._rows)
                 ]
@@ -639,12 +732,16 @@ class GDNReplay:
     def commit(self, lengths):
         if isinstance(lengths, int):
             lengths = [lengths] * len(self._rows)
+        pending = self._rows[0].pending
         if (
-            not self.pending
+            pending is None
             or len(lengths) != len(self._rows)
-            or any(not 0 <= keep <= VERIFY_TOKENS for keep in lengths)
+            or any(not 0 <= keep <= pending.shape[-2] for keep in lengths)
         ):
             raise ValueError("Invalid commit for the active GDN replay.")
+        if not any(lengths):
+            self.abort()
+            return
         for row, keep in zip(self._rows, lengths):
             if keep:
                 row.length += keep
@@ -663,13 +760,21 @@ class GDNReplay:
         ):
             self._batched_checkpoint = None
             self._batched_records = None
-        if any(lengths):
-            if self._batched_pending is not None and all(
-                keep == lengths[0] for keep in lengths
-            ):
-                self._batched_records += ((self._batched_pending, lengths[0]),)
-            else:
-                self._batched_records = None
+        if self._batched_pending is not None and all(
+            keep == lengths[0] for keep in lengths
+        ):
+            self._batched_records += ((self._batched_pending, lengths[0]),)
+            if len(self._batched_records) > _MAX_GATED_HISTORY_CHUNKS:
+                self._batched_records = _pack_records(
+                    self._batched_records, _MAX_GATED_HISTORY_CHUNKS
+                )
+                ((packed, count),) = self._batched_records
+                for b, row in enumerate(self._rows):
+                    row.records = ((packed[b], count),)
+        else:
+            self._batched_records = None
+            for row in self._rows:
+                row.records = _pack_records(row.records, _MAX_GATED_HISTORY_CHUNKS)
         self._batched_pending = None
 
     def abort(self):
@@ -692,11 +797,10 @@ class GDNReplay:
 
     def preview(self):
         """Read the speculative end state without committing it."""
-        if not self.pending:
-            return self.materialize()
-        return self._join(
-            [
-                row._run((*row.records, (row.pending, VERIFY_TOKENS)), flush=True)[0]
-                for row in self._rows
-            ]
-        )
+        states = []
+        for row in self._rows:
+            records = row.records
+            if row.pending is not None:
+                records += ((row.pending, row.pending.shape[-2]),)
+            states.append(row._run(records, flush=True)[0] if records else row.checkpoint)
+        return self._join(states)

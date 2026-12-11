@@ -6,6 +6,7 @@ import logging
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
 import mlx.core as mx
@@ -920,6 +921,7 @@ def stream_generate(
     vision_cache = kwargs.pop("vision_cache", None)
     prompt_cache_state = kwargs.pop("prompt_cache_state", None)
     apc_manager: Optional[_apc.APCManager] = kwargs.pop("apc_manager", None)
+    bypass_apc_cache = kwargs.pop("bypass_apc_cache", False)
     apc_tenant: Optional[str] = kwargs.pop("apc_tenant", None)
     image = image or None
     audio = audio or None
@@ -930,6 +932,39 @@ def stream_generate(
     )
 
     if is_diffusion_model(model, kwargs):
+        if apc_manager is not None:
+            kwargs.setdefault("_apc_manager", apc_manager)
+            if not bypass_apc_cache:
+                # Hash the actual pixels when present. A mutable source path
+                # cannot substitute for their content if hashing fails.
+                image_hash = _apc.hash_image_payload(
+                    pixel_values=pixel_values,
+                    image_ref=image if pixel_values is None else None,
+                )
+                if pixel_values is not None and image_hash == 0:
+                    bypass_apc_cache = True
+                else:
+                    audio_features = kwargs.get("input_features")
+                    video_features = kwargs.get("pixel_values_videos")
+                    kwargs["_apc_semantic_hash"] = _apc.semantic_extra_hash(
+                        tenant=apc_tenant,
+                        image_hash=image_hash,
+                        media={
+                            "audio": (
+                                audio_features if audio_features is not None else audio
+                            ),
+                            "video": (
+                                video_features if video_features is not None else video
+                            ),
+                            "second_per_grid_ts": _apc.video_timing_key(kwargs),
+                            "mm_token_type_ids": kwargs.get("mm_token_type_ids"),
+                            "masks": custom_mask,
+                        },
+                        model=model,
+                        processor=processor,
+                    )
+        if bypass_apc_cache:
+            kwargs["_apc_bypass_cache"] = True
         kwargs["temperature"], kwargs["top_p"], kwargs["top_k"] = (
             resolve_sampling_defaults(
                 model.config,
@@ -983,31 +1018,51 @@ def stream_generate(
         kwargs.get("kv_value_bits"),
     )
 
+    apc_coordinator: Optional[_apc.APCCoordinator] = None
+    reuse_apc = apc_manager is not None and not bypass_apc_cache
+    if apc_manager is not None:
+        apc_coordinator = _apc.APCCoordinator(
+            apc_manager, model.language_model, bypass_cache=bypass_apc_cache
+        )
+        if not apc_coordinator.enabled:
+            # An unsupported cache layout can still use memory admission.
+            apc_coordinator.bypass_cache = True
+            reuse_apc = False
+
     vision_time = 0.0
     if pixel_values is not None:
         vision_start = time.perf_counter()
-        # Vision feature caching: reuse cached image features across turns
+        encode_images = False
+        image_key = None
         if vision_cache is not None and image is not None:
             image_key = processed_image_key(pixel_values, **kwargs)
             cached = vision_cache.get(image_key)
             if cached is not None:
                 kwargs["cached_image_features"] = cached
-            elif hasattr(model, "encode_images"):
-                features = model.encode_images(pixel_values, **kwargs)
-                mx.eval(*features)
-                vision_cache.put(image_key, features)
-                kwargs["cached_image_features"] = features
-            elif hasattr(model, "encode_image"):
-                features = model.encode_image(pixel_values)
-                mx.eval(features)
+            elif hasattr(model, "encode_images") or hasattr(model, "encode_image"):
+                encode_images = True
+        resolve_inputs = getattr(model, "resolve_generation_inputs", None)
+        # Eager vision can allocate before generate_step's prefill reservation.
+        # Guard those allocations using the raw prompt length. The token
+        # reservation is refreshed by generate_step after image/prefix fitting.
+        with (
+            apc_coordinator.prefill_admission(input_ids.size)
+            if apc_coordinator is not None and (encode_images or callable(resolve_inputs))
+            else nullcontext()
+        ):
+            if encode_images:
+                if hasattr(model, "encode_images"):
+                    features = model.encode_images(pixel_values, **kwargs)
+                    mx.eval(*features)
+                else:
+                    features = model.encode_image(pixel_values)
+                    mx.eval(features)
                 vision_cache.put(image_key, features)
                 kwargs["cached_image_features"] = features
 
-        # A model may fit the prompt to its encoded images: the density router of
-        # Granite Docling chooses how many image tokens a page gets.
-        resolve_inputs = getattr(model, "resolve_generation_inputs", None)
-        if callable(resolve_inputs):
-            input_ids, mask = resolve_inputs(input_ids, pixel_values, mask, kwargs)
+            # Granite Docling fits the prompt to its encoded page density.
+            if callable(resolve_inputs):
+                input_ids, mask = resolve_inputs(input_ids, pixel_values, mask, kwargs)
         vision_time = time.perf_counter() - vision_start
 
     # Prompt cache reuse: skip common prefix from previous turn
@@ -1015,7 +1070,6 @@ def stream_generate(
     full_input_ids_list = input_ids.flatten().tolist()
     apc_blocks_in_use: List[_apc.APCBlock] = []
     apc_extra_hash = 0
-    apc_coordinator: Optional[_apc.APCCoordinator] = None
 
     multimodal_token_ids = _apc.multimodal_token_ids_from_config(model.config)
     apc_safe_prefix_min = _apc.media_safe_prefix_min(
@@ -1038,19 +1092,11 @@ def stream_generate(
             multimodal_token_ids,
         )
 
-    if apc_manager is not None:
-        apc_coordinator = _apc.APCCoordinator(apc_manager, model.language_model)
-        if not apc_coordinator.enabled:
-            apc_coordinator = None
-            apc_manager = None
-        else:
-            apc_coordinator.prepare_prefill(len(full_input_ids_list))
-
     video_timing = ()
-    if apc_manager is not None or prompt_cache_state is not None:
+    if reuse_apc or prompt_cache_state is not None:
         video_timing = _apc.video_timing_key(kwargs)
 
-    if apc_manager is not None:
+    if reuse_apc:
         image_hash = _apc.hash_image_payload(pixel_values=pixel_values, image_ref=image)
         audio_features = kwargs.get("input_features")
         video_features = kwargs.get("pixel_values_videos")
@@ -1105,7 +1151,7 @@ def stream_generate(
 
     # APC: cross-request, hash-based prefix lookup. Only consulted if a per-turn
     # PromptCacheState didn't already produce a hit.
-    if apc_manager is not None and reused_prefix_len == 0:
+    if reuse_apc and reused_prefix_len == 0:
         plan = apc_coordinator.lookup(
             full_input_ids_list,
             extra_hash=apc_extra_hash,
@@ -1144,11 +1190,15 @@ def stream_generate(
                         else None
                     ),
                 )
-                kwargs["prompt_cache"] = apc_coordinator.materialize_single(
-                    plan,
-                    min_capacity_tokens=plen + input_ids.shape[1] + 1,
-                    kv_quant_config=_quant_cfg,
-                )
+                try:
+                    kwargs["prompt_cache"] = apc_coordinator.materialize_single(
+                        plan,
+                        min_capacity_tokens=plen + input_ids.shape[1] + 1,
+                        kv_quant_config=_quant_cfg,
+                    )
+                except BaseException:
+                    apc_coordinator.release_hit(plan)
+                    raise
             elif warm_cache is None and matched_blocks:
                 apc_coordinator.release_hit(plan)
 
@@ -1198,11 +1248,12 @@ def stream_generate(
         exact_checkpoint_len = None
         exact_checkpoint_lengths = []
         exact_checkpoint = None
-        if apc_coordinator is not None and apc_coordinator.is_checkpoint:
+        if reuse_apc and apc_coordinator.is_checkpoint:
             exact_checkpoint_lengths = [
                 n - reused_prefix_len
                 for n in apc_coordinator.checkpoint_lengths(
-                    full_input_ids_list, multimodal_token_ids, extra_hash=apc_extra_hash
+                    full_input_ids_list, multimodal_token_ids, extra_hash=apc_extra_hash,
+                    prefill_step_size=kwargs.get("prefill_step_size", DEFAULT_PREFILL_STEP_SIZE),
                 )
                 if n > reused_prefix_len
             ]
@@ -1217,6 +1268,10 @@ def stream_generate(
                 )
 
         stop_check = getattr(tokenizer, "stopping_criteria", None)
+        apc_prefill_kwargs = (
+            {"apc_prefill": apc_coordinator, "apc_prefill_prefix_len": reused_prefix_len}
+            if apc_coordinator is not None else {}
+        )
         gen = generate_step(
             input_ids,
             model,
@@ -1227,6 +1282,7 @@ def stream_generate(
             prompt_cache_checkpoint_lengths=exact_checkpoint_lengths,
             verbose=verbose,
             stop_check=stop_check,
+            **apc_prefill_kwargs,
             **kwargs,
         )
 
@@ -1280,6 +1336,8 @@ def stream_generate(
                 close()
 
         if not generated_tokens:
+            if apc_coordinator is not None and apc_blocks_in_use:
+                apc_coordinator.manager.release(apc_blocks_in_use)
             prompt_time = time.perf_counter() - tic
             prompt_tps = total_prompt_tokens / prompt_time if prompt_time > 0 else 0.0
             yield GenerationResult(
@@ -1308,7 +1366,7 @@ def stream_generate(
             )
 
         # APC: harvest new blocks from the post-generation KV state.
-        if apc_coordinator is not None and not apc_coordinator.is_checkpoint:
+        if reuse_apc and not apc_coordinator.is_checkpoint:
             try:
                 apc_coordinator.commit(
                     tracked_cache,

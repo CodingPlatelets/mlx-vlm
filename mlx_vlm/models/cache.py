@@ -1102,18 +1102,19 @@ class ArraysCache(_BaseCache):
             self._speculation["initial_state"][1] = state
         return state
 
-    def update_gdn_replay(self, q, k, v, g, beta, mask, window):
-        """Try a complete four-token verification in the GDN replay slot."""
+    def update_gdn_replay(self, q, k, v, g, beta, mask, window, *, gate_norm=None):
+        """Try a complete speculative block in the GDN replay slot."""
         from .qwen4_exp.gdn_replay import (
             VERIFY_TOKENS,
             GDNReplay,
             supports_replay,
         )
 
+        length = q.shape[1]
         if (
             window is None
-            or q.shape[1] != VERIFY_TOKENS
-            or self.history_capacity != VERIFY_TOKENS
+            or not 1 <= length <= VERIFY_TOKENS
+            or self.history_capacity != length
             or self._recorded_length(1)
             or not supports_replay(q, k, v, g, beta, mask)
         ):
@@ -1132,7 +1133,7 @@ class ArraysCache(_BaseCache):
             elif initial.dtype != mx.float32 or initial.shape != shape:
                 return None
             replay = GDNReplay(initial, window)
-        output = replay.verify(q, k, v, g, beta, mask)
+        output = replay.verify(q, k, v, g, beta, mask, gate_norm=gate_norm)
         self._gdn_replay = replay
         self._cache[1] = None
         self._speculation["initial_state"][1] = None
@@ -1270,12 +1271,15 @@ class ArraysCache(_BaseCache):
         index: int,
         source: mx.array,
         width: int,
+        *,
+        final_state: Optional[mx.array] = None,
     ) -> None:
         """Record fixed-width temporal states as views into ``source``.
 
         ``source[:, t:t + width]`` is the cache state after retaining ``t``
         tokens from the active block. This covers short convolutions, token
         histories, and similar causal windows without materializing a stack.
+        ``final_state`` can reuse the full window emitted by a fused operator.
         """
         transaction = self._speculation
         if transaction is None:
@@ -1292,7 +1296,7 @@ class ArraysCache(_BaseCache):
             if previous[0] != "window" or previous[2] != width:
                 raise ValueError("A cache slot cannot change its temporal window.")
             source = mx.concatenate([previous[1], source[:, width:]], axis=1)
-        transaction["records"][index] = ("window", source, width)
+        transaction["records"][index] = ("window", source, width, final_state)
 
     @staticmethod
     def _select_speculative_states(record, initial, lengths, total):
@@ -1331,9 +1335,11 @@ class ArraysCache(_BaseCache):
 
     @staticmethod
     def _select_speculative_window(record, lengths):
-        _, source, width = record
+        _, source, width, final_state = record
         if len(set(lengths)) == 1:
             keep = lengths[0]
+            if final_state is not None and keep == source.shape[1] - width:
+                return final_state
             return mx.contiguous(source[:, keep : keep + width])
         positions = mx.array(lengths, dtype=mx.int32)[:, None] + mx.arange(width)
         positions = positions.reshape(*positions.shape, *([1] * (source.ndim - 2)))
@@ -1387,8 +1393,6 @@ class ArraysCache(_BaseCache):
             self.__dict__.update(state)
             self._speculation_generation = generation
             self._speculation = None
-            if self._gdn_replay is not None:
-                self._read_gdn_state()
             self._invalidate_derived_metadata()
 
         return restore
@@ -1441,7 +1445,7 @@ class ArraysCache(_BaseCache):
             else:
                 self._cache[index] = self._select_speculative_window(record, lengths)
         if not keep_any and self._gdn_replay is not None:
-            self._finish_gdn_rollback(initial_state, transaction["records"].get(1))
+            self._finish_gdn_rollback(transaction["records"].get(1))
         self._restore_speculative_metadata(
             lengths,
             transaction["initial_metadata"],
@@ -1458,7 +1462,7 @@ class ArraysCache(_BaseCache):
         initial_state = transaction["initial_state"]
         if self._gdn_replay is not None:
             self._gdn_replay.abort()
-            self._finish_gdn_rollback(initial_state, transaction["records"].get(1))
+            self._finish_gdn_rollback(transaction["records"].get(1))
         self._cache = initial_state
         (
             self._left_padding,
@@ -1469,11 +1473,11 @@ class ArraysCache(_BaseCache):
         self._invalidate_derived_metadata()
         self._speculation = None
 
-    def _finish_gdn_rollback(self, initial_state, record):
-        was_empty = record is not None and record[0] == "replay" and record[1]
-        state = None if was_empty else self._gdn_replay.materialize()
-        self._gdn_replay = None
-        self._cache[1] = initial_state[1] = state
+    def _finish_gdn_rollback(self, record):
+        # Abort restores the committed checkpoint and B1 cursor. Discard
+        # the replay entirely only if the recurrent cache was initially empty.
+        if record is not None and record[0] == "replay" and record[1]:
+            self._gdn_replay = None
 
     def trim(self, n):
         # A materialized recurrent cache cannot remove arbitrary past tokens.

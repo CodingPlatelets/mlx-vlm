@@ -174,11 +174,9 @@ def _server_runtime_snapshot() -> dict:
     drafter = getattr(worker, "draft_model", None)
     draft_config = getattr(drafter, "config", None)
     queue_depth = 0
-    if runtime.response_generator is not None and hasattr(
-        runtime.response_generator, "requests"
-    ):
+    if worker is not None and hasattr(worker, "requests"):
         try:
-            queue_depth = runtime.response_generator.requests.qsize()
+            queue_depth = worker.requests.qsize()
         except Exception:
             queue_depth = 0
     audio_queue_depth = 0
@@ -212,7 +210,7 @@ def _server_runtime_snapshot() -> dict:
         "loaded_tool_parser": (
             _infer_tool_parser_from_processor(processor) if processor else None
         ),
-        "continuous_batching_enabled": runtime.response_generator is not None,
+        "continuous_batching_enabled": worker is not None,
         "request_queue_depth": queue_depth,
         "worker_alive": worker_alive,
         "cache_layout": {
@@ -269,6 +267,9 @@ def _read_tenant_id(http_request) -> Optional[str]:
     return h.get("x-apc-tenant") or h.get("x-tenant-id") or default
 
 
+_USE_RUNTIME_WORKER = object()
+
+
 async def _preflight_stream_context_budget(
     *,
     endpoint: str,
@@ -278,6 +279,7 @@ async def _preflight_stream_context_budget(
     audio: Optional[List] = None,
     videos: Optional[List] = None,
     args: GenerationArguments,
+    worker=_USE_RUNTIME_WORKER,
 ):
     """Reject over-budget streaming requests before the HTTP stream starts."""
     continuation = ACTIVE_CONTINUATION.get()
@@ -289,14 +291,16 @@ async def _preflight_stream_context_budget(
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         return
-    if runtime.response_generator is None:
+    if worker is _USE_RUNTIME_WORKER:
+        worker = runtime.response_generator
+    if worker is None:
         return
     try:
         validate_kwargs = {"images": images, "audio": audio, "args": args}
         if videos is not None:
             validate_kwargs["videos"] = videos
         await asyncio.to_thread(
-            runtime.response_generator.validate_context_budget,
+            worker.validate_context_budget,
             prompt,
             **validate_kwargs,
         )
@@ -660,12 +664,6 @@ def _unload_model_cache_group(cache_group: str) -> bool:
     )
 
     apc_manager = cache.get("apc_manager")
-    if apc_manager is not None:
-        # APC entries own model-specific KV state. Invalidate them before the
-        # generation worker starts releasing the model so no stale entry can
-        # be observed during a concurrent unload/reload transition.
-        apc_manager.clear()
-
     response_generator = cache.get("response_generator")
     if response_generator is not None:
         logger.info("Stopping response generator.")
@@ -674,9 +672,8 @@ def _unload_model_cache_group(cache_group: str) -> bool:
             runtime.response_generator = None
 
     if apc_manager is not None:
-        # A worker that was already draining may have completed an APC store
-        # after the first reset. Clear once more before publishing the cache
-        # group as unloaded.
+        # Drain queued stores first. If shutdown times out, clear keeps any
+        # late leases alive until their holders release them.
         apc_manager.clear()
         if runtime.apc_manager is apc_manager:
             runtime.apc_manager = None
@@ -740,6 +737,29 @@ def get_cached_model(
             model_kind=model_kind,
             revision=revision,
             cancel_event=cancel_event,
+        )
+
+
+def _get_generation_resources(load, model_path, *load_args):
+    """Capture the model and all request-owned references under the load lock."""
+    with _model_load_lock:
+        model, processor, config = load(model_path, *load_args)
+        cache = runtime.model_cache
+        # The default registry slot is the text-generation cache. A loader
+        # serving a different model kind must never inherit that slot's worker.
+        matches = cache.get("model", model) is model and cache.get(
+            "processor", processor
+        ) is processor
+        return SimpleNamespace(
+            model=model,
+            processor=processor,
+            config=config,
+            worker=(
+                cache.get("response_generator", runtime.response_generator)
+                if matches else None
+            ),
+            vision_cache=cache.get("vision_cache") if matches else None,
+            apc_manager=cache.get("apc_manager", runtime.apc_manager) if matches else None,
         )
 
 
@@ -1234,13 +1254,14 @@ def unload_model_sync():
             runtime.realtime_engine = None
             unloaded_any = True
 
-    registry = _model_cache_registry()
-    for cache_group in [key for key, _ in registry.items()]:
-        unloaded_any = _unload_model_cache_group(cache_group) or unloaded_any
+    with _model_load_lock:
+        registry = _model_cache_registry()
+        for cache_group in [key for key, _ in registry.items()]:
+            unloaded_any = _unload_model_cache_group(cache_group) or unloaded_any
 
-    runtime.response_generator = None
-    runtime.apc_manager = None
-    runtime.model_load_progress = None
+        runtime.response_generator = None
+        runtime.apc_manager = None
+        runtime.model_load_progress = None
     gc.collect()
     mx.clear_cache()
     if unloaded_any:
@@ -1253,6 +1274,7 @@ _protocol_deps = SimpleNamespace(
     get_cached_model=lambda *args, **kwargs: _server_package_attr("get_cached_model")(
         *args, **kwargs
     ),
+    get_generation_resources=_get_generation_resources,
     generate=lambda *args, **kwargs: _server_package_attr("generate")(*args, **kwargs),
     stream_generate=lambda *args, **kwargs: _server_package_attr("stream_generate")(
         *args, **kwargs

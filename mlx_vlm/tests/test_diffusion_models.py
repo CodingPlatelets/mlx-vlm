@@ -11,6 +11,7 @@ import mlx.core as mx
 import pytest
 from mlx.utils import tree_map
 
+from mlx_vlm.apc import APCAdmissionError, APCManager
 from mlx_vlm.generate import diffusion
 from mlx_vlm.generate.common import GenerationResult
 from mlx_vlm.generate.dispatch import stream_generate
@@ -632,6 +633,119 @@ class TestMaskedDiffusionServerLane(unittest.TestCase):
 
 
 class TestDiffusionGemma:
+    def test_direct_apc_isolates_tenants_and_images(self, monkeypatch):
+        model = make_diffusion_model(vision=True)
+        manager = APCManager(
+            num_blocks=0,
+            overrides={
+                "checkpoint_entries": 4,
+                "checkpoint_guard_tokens": 1,
+                "checkpoint_interval_tokens": 0,
+                "memory_max_gb": 1 / 1024,
+                "memory_reserve_gb": 0,
+            },
+        )
+        monkeypatch.setattr(manager, "exact_cache_min_tokens", 1)
+        monkeypatch.setattr(manager, "_memory_headroom", lambda: 1 << 20)
+        token_ids = (2, model.config.image_token_id, *range(3, 20))
+        pixels = mx.arange(48, dtype=mx.float32).reshape(1, 3, 4, 4) / 48
+        requests = [
+            ("tenant-a", pixels),
+            ("tenant-b", pixels),
+            ("tenant-a", 1 - pixels),
+        ]
+
+        def generate(tenant, image):
+            return diffusion_responses(
+                model,
+                token_ids,
+                pixel_values=image,
+                apc_tenant=tenant,
+                apc_manager=manager,
+                seed=37,
+                max_tokens=1,
+            )[-1].cached_tokens
+
+        assert [generate(*request) for request in requests] == [0, 0, 0]
+        assert manager.stats.exact_stores == len(requests)
+        assert [generate(*request) for request in requests] == [
+            len(token_ids) - 1
+        ] * len(requests)
+
+        def generate_with_internal_options(**options):
+            return diffusion_responses(
+                model,
+                token_ids,
+                pixel_values=pixels,
+                _apc_manager=manager,
+                max_tokens=1,
+                **options,
+            )[-1].cached_tokens
+
+        # Zero can be a computed key. Its checkpoint must be invisible when
+        # the lower-level entry point receives no semantic identity.
+        assert generate_with_internal_options(_apc_semantic_hash=0) == 0
+        assert manager.stats.exact_stores == len(requests) + 1
+        # The lower-level entry point with no semantic identity still admits
+        # memory, but must neither consume nor publish a checkpoint.
+        with patch.object(
+            manager, "prepare_prefill", wraps=manager.prepare_prefill
+        ) as admit:
+            assert generate_with_internal_options() == 0
+        admit.assert_called()
+        assert manager.stats.exact_stores == len(requests) + 1
+        assert generate_with_internal_options(_apc_semantic_hash=0) == len(token_ids) - 1
+
+    @pytest.mark.parametrize("bypass", [False, True])
+    @pytest.mark.parametrize(
+        "layout,expected_step,sliding_capacity,full_capacity",
+        [
+            ("chunked", 4, 11, 256),
+            ("single-token-chunks", 1, 8, 256),
+            ("vision", None, 13, 256),
+            ("static", None, 16, 16),
+        ],
+    )
+    def test_diffusion_prefill_admission_uses_effective_layout(
+        self, bypass, layout, expected_step, sliding_capacity, full_capacity
+    ):
+        manager = APCManager(num_blocks=0)
+        model = make_diffusion_model()
+        observed = []
+
+        def refuse(reserve):
+            observed.append((manager.memory_plan.chunk_size, reserve))
+            manager._prefill_reserve_bytes = reserve
+            return False
+
+        options = {}
+        if layout == "static":
+            options["diffusion_static_cache"] = True
+        elif layout == "vision":
+            options["pixel_values"] = mx.zeros((1, 3, 4, 4))
+        with (
+            patch.object(manager, "prepare_prefill", side_effect=refuse),
+            patch.object(
+                model, "diffusion_prefill_cache", side_effect=AssertionError("encoder ran")
+            ) as prefill,
+            pytest.raises(APCAdmissionError, match="prefill memory budget"),
+        ):
+            diffusion_responses(
+                model,
+                tuple(range(2, 15)),
+                apc_manager=manager,
+                bypass_apc_cache=bypass,
+                prefill_step_size=1 if layout == "single-token-chunks" else 4,
+                max_tokens=5,
+                **options,
+            )
+        # Two KV planes per layer, with independently shaped sliding/full heads.
+        expected_reserve = 2 * (64 * sliding_capacity + 32 * full_capacity)
+        assert observed == [(expected_step, expected_reserve)]
+        prefill.assert_not_called()
+        assert not manager.memory_plan.lengths
+        assert manager._prefill_reserve_bytes == 0
+
     def test_chunked_diffusion_prefill_matches_unchunked_tokens(self):
         def tokens(step_size):
             responses = diffusion_responses(

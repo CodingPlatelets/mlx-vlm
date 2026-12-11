@@ -1978,7 +1978,7 @@ def test_get_cached_model_omitted_adapter_inherits_loaded_adapter(monkeypatch):
     assert cache["adapter_path"] == "adapter-a"
 
 
-def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypatch):
+def test_unload_model_cache_group_drains_before_clearing_apc(monkeypatch):
     events = []
 
     class FakeAPCManager:
@@ -2020,9 +2020,8 @@ def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypat
     assert server._app_module._unload_model_cache_group("text_generation") is True
 
     assert events == [
-        ("clear", ["old-model-prefix"]),
-        ("stop", []),
-        ("clear", ["draining-worker-prefix"]),
+        ("stop", ["old-model-prefix"]),
+        ("clear", ["old-model-prefix", "draining-worker-prefix"]),
     ]
     assert manager.contents == []
     assert registry.for_kind("text_generation") == {}

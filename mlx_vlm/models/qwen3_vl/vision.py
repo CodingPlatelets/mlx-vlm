@@ -1,3 +1,4 @@
+from functools import partial
 from itertools import accumulate
 from typing import Callable, Optional
 
@@ -42,8 +43,15 @@ def _apply_rotary(tensor, cos, sin) -> mx.array:
     return (tensor * cos + rotate_half(tensor) * sin).astype(tensor.dtype)
 
 
-@mx.compile
+@partial(mx.compile, shapeless=True)
+def _compiled_residual_and_layer_norm(residual, attended, weight, bias, eps):
+    hidden_states = residual + attended
+    return hidden_states, mx.fast.layer_norm(hidden_states, weight, bias, eps)
+
+
 def _residual_and_layer_norm(residual, attended, weight, bias, eps):
+    if mx.default_device() == mx.gpu:
+        return _compiled_residual_and_layer_norm(residual, attended, weight, bias, eps)
     hidden_states = residual + attended
     return hidden_states, mx.fast.layer_norm(hidden_states, weight, bias, eps)
 
@@ -51,6 +59,12 @@ def _residual_and_layer_norm(residual, attended, weight, bias, eps):
 @mx.compile
 def apply_rotary_pos_emb_vision(tensor, freqs) -> mx.array:
     return _apply_rotary(tensor, *_rotary_tables(freqs))
+
+
+@mx.compile
+def _dense_tanh_mlp(x, up_weight, up_bias, down_weight, down_bias):
+    hidden = nn.gelu_approx(mx.addmm(up_bias, x, up_weight.T))
+    return mx.addmm(down_bias, hidden, down_weight.T)
 
 
 class VisionRotaryEmbedding(nn.Module):
@@ -131,10 +145,10 @@ class Attention(nn.Module):
         qkv = (
             self.qkv(x).reshape(seq_length, 3, self.num_heads, -1).transpose(1, 0, 2, 3)
         )
-        q, k, v = mx.split(qkv, 3)
-
-        q = _apply_rotary(q, *rotary_tables)
-        k = _apply_rotary(k, *rotary_tables)
+        # Both Q and K use the same per-position tables. Rotate their shared
+        # view together so each elementwise kernel is launched once per block.
+        qk, v = mx.split(qkv, [2])
+        q, k = mx.split(_apply_rotary(qk, *rotary_tables), 2)
 
         q = q.transpose(0, 2, 1, 3)
         k = k.transpose(0, 2, 1, 3)
@@ -165,7 +179,19 @@ class MLP(nn.Module):
         self.act_fn = nn.GELU(approx="tanh")
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+        fc1, fc2, activation = self.linear_fc1, self.linear_fc2, self.act_fn
+        # Resolve weights at each call so layers share the compiled graph and
+        # quantized projections still dispatch through their own modules.
+        if (
+            type(fc1) is nn.Linear
+            and type(fc2) is nn.Linear
+            and "bias" in fc1
+            and "bias" in fc2
+            and type(activation) is nn.GELU
+            and activation._approx in ("tanh", "precise")
+        ):
+            return _dense_tanh_mlp(x, fc1.weight, fc1.bias, fc2.weight, fc2.bias)
+        return fc2(activation(fc1(x)))
 
 
 class Qwen3VLMoEVisionBlock(nn.Module):

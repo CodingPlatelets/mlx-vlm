@@ -1,7 +1,7 @@
 """Strided, GQA-head-shared Metal kernels for Qwen Sparse Attention."""
 
 from enum import Enum
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import mlx.core as mx
 
@@ -106,6 +106,82 @@ inline half4 qsa_fp4_unpack4(uint four_codes, half scale) {
     return as_type<half4>(half_bits) * half4(scale);
 }
 
+"""
+
+_FP8_ENCODE_HEADER = _FP4_ATTENTION_HEADER + r"""
+inline uchar qsa_encode_e4m3(float value) {
+    // Round to nearest even using the same conversion as MLX's fp8_e4m3.
+    uint bits = as_type<uint>(value);
+    const uint sign = (bits >> 24) & 128u;
+    bits &= 0x7fffffffu;
+    if (bits >= (543u << 21))
+        return uchar(sign | (bits > 0x7f800000u ? 0x7fu : 0x7eu));
+    if (bits < (121u << 23)) {
+        constexpr uint shift = 141u << 23;
+        return uchar(sign | (as_type<uint>(as_type<float>(bits) + as_type<float>(shift)) - shift));
+    }
+    const uint tie = (bits >> 20) & 1u;
+    return uchar(sign | ((bits + (uint(7 - 127) << 23) + 0x7ffffu + tie) >> 20));
+}
+"""
+
+_INDEX_POOL_FP8_HEADER = _FP8_ENCODE_HEADER
+_INDEX_POOL_FP8_SOURCE = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint block = threadgroup_position_in_grid.y;
+    const uint batch = threadgroup_position_in_grid.z;
+    const int start = left_padding[batch * left_padding_strides[0]]
+        + 4 * (firsts[batch] + int(block));
+    const int last = keys_shape[1] - 1;
+
+    float4 pooled(0.0f);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+        const long base = batch * keys_strides[0] + min(start + i, last) * keys_strides[1];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4; ++j)
+            pooled[j] += float(keys[base + (lane * 4 + j) * keys_strides[2]]);
+    }
+
+    // Match the existing pooled-key cast and the centered RMS reduction.
+    float squares = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        pooled[j] = float(T(pooled[j] * 0.25f));
+        squares += pooled[j] * pooled[j];
+    }
+    squares = simd_sum(squares);
+    const float sum = simd_sum(lane == 0 ? squares : 0.0f);
+    const float inv = precise::rsqrt(sum / 128.0f + eps);
+    threadgroup T normed[128];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        const uint d = lane * 4u + j;
+        normed[d] = T((pooled[j] * inv) * (1.0f + float(weight[d * weight_strides[0]])));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t dst = (size_t(batch) * threadgroups_per_grid.y + block) * 128;
+    const long pos_base = batch * positions_strides[1] + min(start, last) * positions_strides[2];
+    constexpr int half_dim = ROTARY_DIM / 2;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        const uint d = lane * 4u + j;
+        T value = normed[d];
+        if (d < ROTARY_DIM) {
+            const uint frequency = d % half_dim;
+            const int axis = MROPE ? selector[frequency * selector_strides[0]] : 0;
+            const float angle = float(positions[pos_base + axis * positions_strides[0]])
+                * inv_freq[frequency * inv_freq_strides[0]];
+            const float c = metal::cos(angle), s = metal::sin(angle);
+            const float a = float(value);
+            if (d < half_dim)
+                value = T(a * c - float(normed[d + half_dim]) * s);
+            else
+                value = T(a * c + float(normed[d - half_dim]) * s);
+        }
+        out[dst + d] = qsa_encode_e4m3(float(value));
+    }
 """
 
 _DECODE_HEADER = _FP4_ATTENTION_HEADER + r"""
@@ -1176,6 +1252,32 @@ _PREFILL_WIDE_SOURCE = r"""
     }
 """
 
+_PREFILL_WIDE_GATED_HEADER = _PREFILL_WIDE_HEADER + r"""
+template <typename T, typename P>
+inline T qsa_gate_output(
+    T value, P gate, const constant int64_t* strides, uint b, uint h, uint q, uint d
+) {
+    const T x = gate[qsa_row(strides, b, h, q) + d * strides[3]];
+    // MLX rounds the low-precision exponential and sigmoid before the product.
+    T e;
+    if constexpr (is_same_v<T, half>) e = precise::exp(abs(x));
+    else e = T(precise::exp(abs(float(x))));
+    const auto y = 1 / (1 + e);
+    const T sigmoid = x < 0 ? y : 1 - y;
+    return value * sigmoid;
+}
+"""
+
+_PREFILL_WIDE_GATED_SOURCE = _PREFILL_WIDE_SOURCE.replace(
+    "T(o_frags[id][j] * inv_sum[0])",
+    "qsa_gate_output(T(o_frags[id][j] * inv_sum[0]), gate, gate_strides, "
+    "b, h, q, d_group * 128 + sn + id * 16 + j)",
+).replace(
+    "T(o_frags[id][4 + j] * inv_sum[1])",
+    "qsa_gate_output(T(o_frags[id][4 + j] * inv_sum[1]), gate, gate_strides, "
+    "b, h, q + 1, d_group * 128 + sn + id * 16 + j)",
+)
+
 
 _NVFP4_MARK_HEADER = _PAIR_HEADER + r"""
 template <int BLOCK, int TOPK, typename B, typename A>
@@ -1728,28 +1830,28 @@ _INDEX_SCORE_SOURCE = r"""
     }
 """
 
-_INDEX_UNPACK_SOURCE = r"""
-    const int b = int(threadgroup_position_in_grid.y);
-    const int blocks = keys_shape[2];
-    const size_t i = size_t(thread_position_in_grid.x) * 4;
-    if (i >= size_t(blocks) * D) return;
-    auto base = keys + qsa_row(keys_strides, b, 0, i / D)
-               + (i % D) * keys_strides[3];
-    if (keys_strides[3] == 1) {
-        auto v = *reinterpret_cast<const device metal::packed_uchar4*>(base);
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 4; ++j) out[size_t(b) * blocks * D + i + j] = T(lut[v[j]]);
-    } else {
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 4; ++j)
-            out[size_t(b) * blocks * D + i + j] = T(lut[base[j * keys_strides[3]]]);
-    }
-"""
-
-_INDEX_NAX_HEADER = _ATTENTION_HEADER + r"""
+_INDEX_NAX_HEADER = _FP4_ATTENTION_HEADER + r"""
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#if __METAL_VERSION__ >= 410
+#include <metal_packed_numeric>
+#endif
 using namespace mpp::tensor_ops;
+
+template <typename T, typename P>
+inline vec<T, 8> qsa_index_fp8x8(P src, long stride) {
+#if __METAL_VERSION__ >= 410
+    if (stride == 1 && (reinterpret_cast<ulong>(src) & 3ul) == 0) {
+        using Packed = packed_metal_fp8_e4m3<8>;
+        const uint2 words = uint2(*reinterpret_cast<const device packed_uint2*>(src));
+        return vec<T, 8>(unpack<float>(Packed(as_type<Packed::storage_type>(words))));
+    }
+#endif
+    vec<T, 8> decoded;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 8; ++j) decoded[j] = T(qsa_e4m3_half(src[j * stride]));
+    return decoded;
+}
 """
 
 _INDEX_NAX_SOURCE = r"""
@@ -1811,7 +1913,9 @@ _INDEX_NAX_SOURCE = r"""
                        + (d + feature) * keys_strides[3];
             V8 data(0);
             if (block < blocks) {
-                if (keys_strides[3] == 1 && (reinterpret_cast<ulong>(src) & 15ul) == 0) {
+                if constexpr (PACKED) {
+                    data = qsa_index_fp8x8<T>(src, keys_strides[3]);
+                } else if (keys_strides[3] == 1 && (reinterpret_cast<ulong>(src) & 15ul) == 0) {
                     data = *reinterpret_cast<const device V8*>(src);
                 } else {
                     #pragma clang loop unroll(full)
@@ -2087,6 +2191,44 @@ def _metal_kernel(name, inputs, outputs, source, header=""):
     )
 
 
+def fuse_decode_index_blocks(
+    cache, raw_keys, full_position_ids, left_padding, firsts, row_complete,
+    width, ratio, norm, rotary, *, training=False,
+):
+    """Append a short FP8 block suffix using the standard fused MRoPE math."""
+    if (
+        getattr(cache, "indexer_kv_dtype", None) != "fp8"
+        or training or norm.training
+        or ratio != 4 or not 1 <= width <= 2
+        or raw_keys.shape[-1] != 128
+        or raw_keys.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or full_position_ids.ndim not in (2, 3)
+        or not getattr(rotary, "fused_apply", False) or rotary.pairing != "half_split"
+        or not 0 < rotary.dim <= 128 or rotary.dim % 2
+        or any(pad < 0 for pad in getattr(cache, "left_padding_host", ()))
+        or not _metal_available()
+    ):
+        return None
+    multi = full_position_ids.ndim == 3
+    positions = full_position_ids if multi else full_position_ids[None]
+    batch = raw_keys.shape[0]
+    kernel = _metal_kernel(
+        "index_pool_fp8", ("keys", "positions", "left_padding", "firsts", "weight", "eps",
+                           "inv_freq", "selector"),
+        ("out",), _INDEX_POOL_FP8_SOURCE, _INDEX_POOL_FP8_HEADER,
+    )
+    blocks = kernel(
+        inputs=[raw_keys, positions, left_padding, mx.array(firsts, dtype=mx.int32),
+                norm.weight, norm.eps, rotary.inv_freq, rotary.position_selector],
+        template=[("T", raw_keys.dtype), ("ROTARY_DIM", rotary.dim), ("MROPE", multi)],
+        grid=(32, width, batch), threadgroup=(32, 1, 1),
+        output_shapes=[(batch, 1, width, 128)], output_dtypes=[mx.uint8],
+    )[0]
+    if hasattr(cache, "index_block_counts"):
+        return cache.store_index_blocks(blocks, ratio, firsts, row_complete, encoded=True)
+    return cache.append_index_blocks(blocks, ratio, encoded=True)
+
+
 @lru_cache(maxsize=2)
 def _index_fp8_lut(packed):
     if not packed:
@@ -2105,21 +2247,6 @@ def _index_nax_eligible(queries, keys):
         and (keys.dtype == mx.uint8 or queries.dtype == keys.dtype)
         and _nax_available()
     )
-
-
-def _unpack_index_keys(keys, dtype):
-    batch, _, blocks, dim = keys.shape
-    kernel = _metal_kernel(
-        "index_unpack_fp8", ("keys", "lut"), ("out",), _INDEX_UNPACK_SOURCE, _ATTENTION_HEADER,
-    )
-    return kernel(
-        inputs=[keys, _index_fp8_lut(True)],
-        template=[("T", dtype), ("D", dim)],
-        grid=(blocks * dim // 4, batch, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[keys.shape],
-        output_dtypes=[dtype],
-    )[0]
 
 
 def score_index_blocks(queries, keys):
@@ -2155,15 +2282,13 @@ def score_index_blocks(queries, keys):
         )[0]
 
     if _index_nax_eligible(queries, keys):
-        if packed:
-            keys = _unpack_index_keys(keys, queries.dtype)
         kernel = _metal_kernel(
             "index_scores_nax", ("queries", "keys"), ("out",),
             _INDEX_NAX_SOURCE, _INDEX_NAX_HEADER,
         )
         return kernel(
             inputs=[queries, keys],
-            template=[*template, ("T", queries.dtype)],
+            template=[*template, ("T", queries.dtype), ("PACKED", packed)],
             grid=(((query_length + 15) // 16) * 128, (blocks + 127) // 128, batch),
             threadgroup=(128, 1, 1),
             output_shapes=output_shapes,
@@ -2226,9 +2351,6 @@ def rank_index_blocks(queries, keys, complete_counts, topk):
     # Submit each compact result so MLX can release its score graph and
     # throttle in-flight buffers. The concatenation depends on the submitted
     # results without waiting on the host after each chunk.
-    # Unpack long FP8 keys once, outside the query-chunk loop.
-    if nax and keys.dtype == mx.uint8:
-        keys = _unpack_index_keys(keys, queries.dtype)
     alignment = 16 if nax and max_chunk >= 16 else 1
     chunk = max(1, max_chunk // alignment * alignment)
     selected = []
@@ -2480,7 +2602,7 @@ def _prefill_nvfp4_dequantize_padded(keys, values, k_scales, v_scales, left_padd
 
 def _qsa_wide_prefill(
     queries, keys, values, k_scales, v_scales, block_indices, query_ends, left_padding,
-    scale, template, capacity, can_overflow,
+    scale, template, capacity, can_overflow, gate,
 ):
     key_length = keys.shape[2]
     compact = None
@@ -2493,13 +2615,21 @@ def _qsa_wide_prefill(
     dkeys, dvalues, nan_groups, has_nan = _prefill_nvfp4_dequantize_padded(
         keys, values, k_scales, v_scales, left_padding, queries.dtype, compact,
     )
-    prefill = _metal_kernel(
-        "prefill_nax_wide", ("queries", "keys", "values", "nan_groups", "has_nan", "left_padding",
-                             "plan_tags", "plan_cuts", "scale", "offsets"),
-        ("out",), _PREFILL_WIDE_SOURCE, _PREFILL_WIDE_HEADER,
-    )
+    names = ("queries", "keys", "values", "nan_groups", "has_nan", "left_padding",
+             "plan_tags", "plan_cuts", "scale", "offsets")
+    inputs = [queries, dkeys, dvalues, nan_groups, has_nan, left_padding, tags, cuts, scale, offsets]
+    if gate is None:
+        prefill = _metal_kernel(
+            "prefill_nax_wide", names, ("out",), _PREFILL_WIDE_SOURCE, _PREFILL_WIDE_HEADER,
+        )
+    else:
+        prefill = _metal_kernel(
+            "prefill_nax_wide_gated", (*names, "gate"), ("out",),
+            _PREFILL_WIDE_GATED_SOURCE, _PREFILL_WIDE_GATED_HEADER,
+        )
+        inputs.append(gate)
     wide = prefill(
-        inputs=[queries, dkeys, dvalues, nan_groups, has_nan, left_padding, tags, cuts, scale, offsets],
+        inputs=inputs,
         template=template + [("COMPACT", compact is not None), ("CHECK_OVERFLOW", can_overflow)],
         grid=(256, tags.shape[0], keys.shape[1]), threadgroup=(256, 1, 1),
         output_shapes=[queries.shape], output_dtypes=[queries.dtype],
@@ -2530,11 +2660,12 @@ def _qsa_wide_prefill(
         grid=(256, batch * keys.shape[1] * ((query_length + 1) // 2), 1), threadgroup=(256, 1, 1),
         output_shapes=[queries.shape], output_dtypes=[queries.dtype],
     )[0]
-    return mx.where((offsets[:, -1] > capacity)[:, None, None, None], packed, wide)
+    return mx.where((offsets[:, -1] > capacity)[:, None, None, None],
+                    _apply_qsa_gate(packed, gate), wide)
 
 
 def _qsa_nax_prefill(queries, keys, values, k_scales, v_scales, block_indices,
-                     query_ends, left_padding, scale, template, packed, block_size):
+                     query_ends, left_padding, scale, template, packed, block_size, gate=None):
     batch, _, query_length, _ = queries.shape
     topk = block_indices.shape[-1]
     if packed and query_length >= _NVFP4_PREFILL_MIN_QUERIES and topk >= 32:
@@ -2551,10 +2682,12 @@ def _qsa_nax_prefill(queries, keys, values, k_scales, v_scales, block_indices,
             capacity = min(max_unique, _NVFP4_PREFILL_WIDE_MAX_BLOCKS, pad_budget // 4)
             can_overflow = capacity < max_unique
         if full or capacity > 0:
-            return _qsa_wide_prefill(
+            fuse_gate = query_length > 32 and gate is not None and gate.dtype == queries.dtype
+            out = _qsa_wide_prefill(
                 queries, keys, values, k_scales, v_scales, block_indices, query_ends, left_padding,
-                scale, template, capacity, can_overflow,
+                scale, template, capacity, can_overflow, gate if fuse_gate else None,
             )
+            return out if fuse_gate else _apply_qsa_gate(out, gate)
     pairs = (query_length + 1) // 2
     union_blocks, union_counts = _prefill_pairs(block_indices, query_ends, left_padding, block_size)
     inputs = [queries, keys, values, k_scales, v_scales, query_ends, left_padding, scale,
@@ -2582,11 +2715,12 @@ def _qsa_nax_prefill(queries, keys, values, k_scales, v_scales, block_indices,
 
     half_pv = packed and block_indices.shape[-1] <= 16
     prefill = _metal_kernel(kernel_name, names, ("out",), source, _PREFILL_NAX_HEADER)
-    return prefill(
+    out = prefill(
         inputs=inputs, template=template + [("HALF_PV", half_pv)],
         grid=(256, batch * keys.shape[1] * pairs, 1), threadgroup=(256, 1, 1),
         output_shapes=[queries.shape], output_dtypes=[queries.dtype],
     )[0]
+    return _apply_qsa_gate(out, gate)
 
 
 def _unpruned_prefill(queries, keys, values, query_ends, left_padding, scale):
@@ -2618,9 +2752,29 @@ def _decode_splits(visible_block_limit, batch, heads):
     return 1 << (budget.bit_length() - 1), blocks_per_split
 
 
+def _qsa_head_gate(gate, queries):
+    if gate is None:
+        return None
+    batch, heads, length, dim = queries.shape
+    if gate.shape == (batch, length, heads * dim):
+        return gate.reshape(batch, length, heads, dim).transpose(0, 2, 1, 3)
+    if gate.shape != queries.shape:
+        raise ValueError("QSA gate must have shape (B, T, H * D) or (B, H, T, D)")
+    return gate
+
+
+@partial(mx.compile, shapeless=True)
+def _multiply_qsa_gate(output, gate):
+    return output * mx.sigmoid(gate)
+
+
+def _apply_qsa_gate(output, gate):
+    return output if gate is None else _multiply_qsa_gate(output, gate)
+
+
 def qsa_sparse_attention(
     queries, keys, values, block_indices, query_ends, *, scale, block_size,
-    left_padding=None, allow_sparse_decode=True, _plan=None,
+    left_padding=None, allow_sparse_decode=True, gate=None, _plan=None,
 ):
     """Attend to sorted selected blocks and the open causal tail using strided KV."""
     plan = _plan or select_qsa_execution_plan(
@@ -2630,6 +2784,7 @@ def qsa_sparse_attention(
     if plan is not QSAExecutionPlan.INDEXED_SPARSE_PREFILL:
         raise ValueError(f"The indexed QSA kernel cannot run plan {plan.value}.")
 
+    gate = _qsa_head_gate(gate, queries)
     batch, heads, query_length, dim = queries.shape
     topk = block_indices.shape[-1]
     scale_array, zero_padding = _attention_scalars(float(scale), batch)
@@ -2637,7 +2792,9 @@ def qsa_sparse_attention(
     if query_length > 4 and _kv_codes(keys).shape[2] < (topk + 1) * block_size:
         # The first chunk needs full causal attention. Native SDPA avoids
         # sparse staging. NVFP4 materializes only this bounded short prefix.
-        return _unpruned_prefill(queries, keys, values, query_ends, left_padding, scale)
+        return _apply_qsa_gate(
+            _unpruned_prefill(queries, keys, values, query_ends, left_padding, scale), gate
+        )
 
     packed = isinstance(keys, (tuple, list))
     if packed:
@@ -2666,15 +2823,16 @@ def qsa_sparse_attention(
     ]
     if query_length > 4 and group == 8:
         if dim == 256 and block_size == 4 and _nax_available():
-            return _qsa_nax_prefill(*inputs, template, packed, block_size)
+            return _qsa_nax_prefill(*inputs, template, packed, block_size, gate)
         prefill = _metal_kernel(
             "prefill_mma", names, ("out",), _PREFILL_SOURCE, _PREFILL_HEADER,
         )
-        return prefill(
+        out = prefill(
             inputs=inputs, template=template, grid=(64, rows, 1),
             threadgroup=(64, 1, 1), output_shapes=[queries.shape],
             output_dtypes=[queries.dtype],
         )[0]
+        return _apply_qsa_gate(out, gate)
 
     max_blocks = min(topk + 1, (keys.shape[2] + block_size - 1) // block_size)
     splits, blocks_per_split = _decode_splits(max_blocks, batch, heads)
@@ -2685,11 +2843,12 @@ def qsa_sparse_attention(
             "decode_direct", names, ("out",),
             _DECODE_SOURCE + _DECODE_DIRECT_OUTPUT, _DECODE_HEADER,
         )
-        return direct(
+        out = direct(
             inputs=inputs, template=decode_template,
             grid=(decode_threads, rows, 1), threadgroup=(decode_threads, 1, 1),
             output_shapes=[queries.shape], output_dtypes=[queries.dtype],
         )[0]
+        return _apply_qsa_gate(out, gate)
     partial = _metal_kernel(
         "decode_split", names, ("partial", "stats"),
         _DECODE_SOURCE + _DECODE_PARTIAL_OUTPUT, _DECODE_HEADER,
@@ -2704,16 +2863,17 @@ def qsa_sparse_attention(
         output_shapes=[(rows * group, splits, dim), (rows * group, splits, 2)],
         output_dtypes=[mx.float32, mx.float32],
     )
-    return combine(
+    out = combine(
         inputs=[*parts, queries], template=common + [("SPLITS", splits)],
         grid=(dim, rows * group, 1), threadgroup=(min(dim, 64), 1, 1),
         output_shapes=[queries.shape], output_dtypes=[queries.dtype],
     )[0]
+    return _apply_qsa_gate(out, gate)
 
 
 def dispatch_qsa_attention(
     queries, keys, values, block_indices, query_ends, *, cache, scale, block_size,
-    causal, mask, mask_factory, left_padding=None, allow_sparse_decode=True,
+    causal, mask, mask_factory, left_padding=None, allow_sparse_decode=True, gate=None,
 ):
     """Dispatch to native indexed attention or the masked SDPA fallback."""
     plan = select_qsa_execution_plan(
@@ -2723,10 +2883,11 @@ def dispatch_qsa_attention(
     if plan is QSAExecutionPlan.INDEXED_SPARSE_PREFILL:
         return qsa_sparse_attention(
             queries, keys, values, block_indices, query_ends, scale=scale,
-            block_size=block_size, left_padding=left_padding, _plan=plan,
+            block_size=block_size, left_padding=left_padding, gate=gate, _plan=plan,
         )
     if mask is None:
         mask = mask_factory()
-    return scaled_dot_product_attention(
+    out = scaled_dot_product_attention(
         queries, keys, values, cache=cache, scale=scale, mask=mask,
     )
+    return _apply_qsa_gate(out, _qsa_head_gate(gate, queries))

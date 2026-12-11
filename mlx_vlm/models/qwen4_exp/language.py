@@ -40,17 +40,19 @@ from ..qwen3_5.language import (
 )
 from ..qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
-from . import fused_ops
+from . import fused_ops, qsa_kernel
 from .config import ModelConfig, TextConfig
 from .fused_ops import inject as _qwen4_inject
 from .ple_fast import make_ple_prefetcher, prepare_ple_embeddings, resolve_ple_embeddings
-from .qsa_kernel import dispatch_qsa_attention, rank_index_blocks
+from .qsa_kernel import _apply_qsa_gate, dispatch_qsa_attention, rank_index_blocks
 from .qsa_kv_cache import (
     BatchQSAKVCache,
     QSAKVCache,
     QSANVFP4KVCache,
     QSAQuantizedKVCache as QSAQuantizedKVCache,
 )
+
+_fuse_decode_index_blocks = getattr(qsa_kernel, "fuse_decode_index_blocks", None)
 
 
 def _row_invariant_quantized_projection(linear, x: mx.array) -> mx.array:
@@ -278,6 +280,13 @@ class Qwen4ExpQSAIndexer(nn.Module):
         width = max(end - start for end, start in zip(row_complete, firsts))
         if width == 0:
             return previous[..., :complete, :]
+        if _fuse_decode_index_blocks is not None:
+            fused = _fuse_decode_index_blocks(
+                cache, raw_keys, full_position_ids, left_padding, firsts, row_complete,
+                width, ratio, self.k_layernorm, self.rotary_emb, training=self.training,
+            )
+            if fused is not None:
+                return fused
         starts = None
         if zero_padding and min(firsts) == max(firsts):
             first = firsts[0] * ratio
@@ -371,6 +380,17 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         self.k_norm = Qwen4ExpRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.indexer = Qwen4ExpQSAIndexer(config, self.rotary_emb)
 
+    def _project_qsa(self, x, linears=None):
+        projections = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+        projected = fused_ops._project_coinputs(
+            self, projections, x, decode_only=linears is not None
+        )
+        if projected is not None:
+            return projected
+        if linears is not None:
+            return linears(projections, x)
+        return tuple(linear(x) for linear in projections)
+
     def __call__(
         self,
         x: mx.array,
@@ -379,8 +399,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_ids: Optional[mx.array] = None,
         position_embeddings: Optional[tuple[mx.array, mx.array]] = None,
     ) -> mx.array:
-        selection = self.indexer.select(x, cache, position_ids)
         if isinstance(mask, str) and mask not in ("causal", "left_padded_decode"):
+            self.indexer.select(x, cache, position_ids)
             return super().__call__(
                 x,
                 mask=mask,
@@ -389,7 +409,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 position_embeddings=position_embeddings,
             )
 
-        projected = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        *projected, index_qk = self._project_qsa(x)
+        selection = self.indexer.select_from_projected(index_qk, cache, position_ids)
         return self.o_proj(
             self._attend_indexed(
                 projected, selection, cache, position_ids, position_embeddings, mask
@@ -434,9 +455,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             mask=None,
             mask_factory=build_mask,
             left_padding=selection.left_padding,
+            gate=None,
         )
-        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        return output * mx.sigmoid(gate)
+        # Keep the wide NAX prefill pipeline free of the gate's register pressure.
+        output = output.transpose(0, 2, 1, 3)
+        return _apply_qsa_gate(output, gate.reshape(output.shape)).reshape(batch, length, -1)
 
 
 class Qwen4ExpGatedResidual(nn.Module):
@@ -822,7 +845,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 hidden_states, input_ids, cache, mask, ple_embeddings
             )
             hidden_states, normed = fused_ops.add_and_norm(
-                hidden_states, ple, self.attn_hyper_connection.hc_norm
+                hidden_states, ple, self.attn_hyper_connection.hc_norm, defer_norm=True
             )
 
         mixed, hyper_input, injection_weights = self.attn_hyper_connection(
@@ -835,14 +858,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 mixed, mask=mask, cache=cache, position_ids=position_ids
             )
         hidden_states, normed = fused_ops.inject_and_norm(
-            branch, hyper_input, injection_weights, self.mlp_hyper_connection.hc_norm
+            branch, hyper_input, injection_weights, self.mlp_hyper_connection.hc_norm,
+            defer_norm=True,
         )
 
         mixed, hyper_input, injection_weights = self.mlp_hyper_connection(
             hidden_states, normed=normed
         )
         branch = self.mlp(mixed)
-        return fused_ops.inject_and_norm(branch, hyper_input, injection_weights, next_norm)
+        return fused_ops.inject_and_norm(
+            branch, hyper_input, injection_weights, next_norm, defer_norm=True
+        )
 
 
 def _next_hc_norm(layers, index, layer_count, final_norm):
@@ -1122,10 +1148,7 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         return gated_values + module._short_conv(normed, cache)
 
     def _qsa_attention(self, attention, hidden_states, cache, position_ids, mask):
-        *qkv, projected = self._linears(
-            (attention.q_proj, attention.k_proj, attention.v_proj, attention.indexer.index_qk_proj),
-            hidden_states,
-        )
+        *qkv, projected = attention._project_qsa(hidden_states, self._linears)
         selection = attention.indexer.select_from_projected(
             projected, cache, position_ids
         )
@@ -1170,7 +1193,7 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                 ple_embeddings,
             )
             hidden, normed = fused_ops.add_and_norm(
-                hidden, ple, layer.attn_hyper_connection.hc_norm
+                hidden, ple, layer.attn_hyper_connection.hc_norm, defer_norm=True
             )
 
         mixed, hyper_input, injection = self._hyper_connection(
@@ -1187,14 +1210,14 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                 mask,
             )
         hidden, normed = fused_ops.inject_and_norm(
-            branch, hyper_input, injection, layer.mlp_hyper_connection.hc_norm
+            branch, hyper_input, injection, layer.mlp_hyper_connection.hc_norm, defer_norm=True
         )
 
         mixed, hyper_input, injection = self._hyper_connection(
             layer.mlp_hyper_connection, hidden, normed=normed
         )
         branch = self._feed_forward(layer.mlp, mixed)
-        return fused_ops.inject_and_norm(branch, hyper_input, injection, next_norm)
+        return fused_ops.inject_and_norm(branch, hyper_input, injection, next_norm, defer_norm=True)
 
     def _model(
         self,
@@ -1425,10 +1448,11 @@ class LanguageModel(Qwen3_5LanguageModel):
         # same backing buffers. This preserves dependency order without adding
         # a host synchronization point.
         backing_arrays = [
-            entry.evaluation_state() if isinstance(entry, ArraysCache) else entry.state
+            entry.evaluation_state() if hasattr(entry, "evaluation_state") else entry.state
             for entry in cache
         ]
         mx.async_eval(backing_arrays)
+        del backing_arrays
         cache_entry = cache[self.model.fa_idx]
         cache_offset = getattr(cache_entry, "offset", 0)
         if isinstance(cache_offset, mx.array) and cache_offset.ndim > 0:

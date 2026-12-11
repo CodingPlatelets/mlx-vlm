@@ -1565,6 +1565,110 @@ def test_stream_generate_budget_follows_default_thinking(override, prompt_ids):
     assert criteria(52) == (100 if enabled else None)
 
 
+@pytest.mark.parametrize("bypass", [False, True])
+@pytest.mark.parametrize("refuse", [False, True])
+def test_stream_vision_admission_precedes_embedding_and_releases_reservation(
+    bypass, refuse, monkeypatch
+):
+    manager = apc_module.APCManager(num_blocks=0)
+    model = SimpleNamespace(
+        config=MockConfig(),
+        language_model=SimpleNamespace(make_cache=lambda: [KVCache()]),
+        encode_image=MagicMock(side_effect=RuntimeError("vision encode failed")),
+    )
+    vision_cache = SimpleNamespace(get=lambda _: None, put=MagicMock())
+    observed = []
+
+    def prepare(reserve):
+        observed.append(list(manager.memory_plan.lengths))
+        manager._prefill_reserve_bytes = reserve + 1
+        return not refuse
+
+    monkeypatch.setattr(manager, "prepare_prefill", prepare)
+    error = apc_module.APCAdmissionError if refuse else RuntimeError
+    message = "prefill memory budget" if refuse else "vision encode failed"
+    with pytest.raises(error, match=message):
+        list(dispatch_module.stream_generate(
+            model, MockProcessor(), "",
+            image="image.png",
+            input_ids=mx.array([[1, 2, 3, 4]]),
+            pixel_values=mx.zeros((1, 3, 4, 4)),
+            vision_cache=vision_cache,
+            apc_manager=manager,
+            bypass_apc_cache=bypass,
+        ))
+    assert observed == [[4]]
+    assert model.encode_image.call_count == (0 if refuse else 1)
+    vision_cache.put.assert_not_called()
+    assert not manager.memory_plan.lengths
+    assert manager._prefill_reserve_bytes == 0
+
+
+@pytest.mark.parametrize("headroom_mib", [128, 256])
+def test_generate_step_readmits_unchunked_vision_prefill(headroom_mib, monkeypatch):
+    from mlx_vlm.models.gemma4.language import LanguageModel
+
+    prompt_len = 32768
+    chunk_size = 1024
+    manager = apc_module.APCManager(num_blocks=0)
+    manager.memory_reserve_bytes = 0
+    monkeypatch.setattr(manager, "_memory_headroom", lambda: headroom_mib << 20)
+    events = []
+
+    class SlidingAndFullLanguageModel:
+        config = SimpleNamespace(use_bidirectional_attention="vision")
+        chunked_prefill_policy = LanguageModel.chunked_prefill_policy
+
+        def make_cache(self):
+            return [RotatingKVCache(max_size=4096), KVCache()]
+
+        def __call__(self, inputs, inputs_embeds=None, **kwargs):
+            events.append(("prefill", manager._prefill_reserve_bytes >> 20))
+            assert inputs_embeds.shape[1] == prompt_len
+            return LanguageModelOutput(logits=mx.zeros((1, 1, 2)))
+
+    def embed(input_ids, *args, **kwargs):
+        events.append(("embed", manager._prefill_reserve_bytes >> 20))
+        return SimpleNamespace(
+            inputs_embeds=mx.zeros((*input_ids.shape, 1)),
+            to_dict=lambda: {"mm_token_type_ids": mx.ones_like(input_ids)},
+        )
+
+    model = SimpleNamespace(
+        config=MockConfig(),
+        language_model=SlidingAndFullLanguageModel(),
+        get_input_embeddings=embed,
+    )
+    with contextlib.closing(manager):
+        coordinator = manager.coordinator(model)
+        observed_cache = model.language_model.make_cache()
+        for layer, head_dim in zip(observed_cache, (512, 256)):
+            state = mx.zeros((1, 1, 1, head_dim), dtype=mx.float16)
+            layer.update_and_fetch(state, state)
+        coordinator.observe_cache(observed_cache, 1)
+
+        request = ar_module.generate_step(
+            mx.ones((1, prompt_len), dtype=mx.int32),
+            model,
+            pixel_values=None,
+            mask=None,
+            max_tokens=0,
+            prefill_step_size=chunk_size,
+            apc_prefill=coordinator,
+        )
+        if headroom_mib < 192:
+            with pytest.raises(
+                apc_module.APCAdmissionError, match="prefill memory budget"
+            ):
+                list(request)
+            assert events == [("embed", 84)]
+        else:
+            assert list(request) == []
+            assert events == [("embed", 84), ("prefill", 192)]
+        assert manager._prefill_reserve_bytes == 0
+        assert manager.memory_plan.lengths == []
+
+
 @pytest.mark.parametrize("reused_prefix", [0, 1, 2])
 def test_stream_generate_stores_checkpoint_only_before_decode(reused_prefix):
     class FakeStoppingCriteria:
@@ -1593,7 +1697,8 @@ def test_stream_generate_stores_checkpoint_only_before_decode(reused_prefix):
     coordinator.checkpoint_lengths.return_value = [2, 3]
 
     def fake_generate_step(*args, **kwargs):
-        coordinator.prepare_prefill.assert_called_once_with(4)
+        assert kwargs["apc_prefill"] is coordinator
+        assert kwargs["apc_prefill_prefix_len"] == reused_prefix
         assert args[0].shape[1] == 4 - reused_prefix
         for n in kwargs["prompt_cache_checkpoint_lengths"]:
             kwargs["prompt_cache_checkpoint"](n, kwargs["prompt_cache"])

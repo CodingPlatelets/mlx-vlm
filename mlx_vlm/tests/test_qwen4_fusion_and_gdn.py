@@ -3,17 +3,20 @@
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import patch
+from weakref import ref
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
+from mlx_vlm.models import exact_speculative_verify as exact_verify
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.exact_speculative_verify import exact_speculative_verify_weight
 from mlx_vlm.models.qwen3_5 import gated_delta as gd
@@ -22,12 +25,16 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import (
     _mxfp8_gate_up,
 )
 from mlx_vlm.models.qwen4_exp import fused_ops as fused
+from mlx_vlm.models.qwen4_exp import language as qwen4_language
 from mlx_vlm.models.qwen4_exp.config import TextConfig
 from mlx_vlm.models.qwen4_exp.language import (
+    Qwen4ExpAttention,
     Qwen4ExpBatchInvariantForward,
+    Qwen4ExpGatedDeltaNet,
     Qwen4ExpGatedResidual,
     Qwen4ExpModel,
     Qwen4ExpNGramEmbedding,
+    Qwen4ExpQSAIndexer,
     Qwen4ExpRMSNorm,
     Qwen4ExpSparseMoeBlock,
 )
@@ -36,7 +43,7 @@ from mlx_vlm.models.qwen4_exp.ple_fast import (
     resolve_ple_embeddings,
 )
 from mlx_vlm.models.qwen4_exp.ple_storage import OffloadedNGramEmbedding
-from mlx_vlm.models.switch_layers import SwitchGLU, _scatter_unsort
+from mlx_vlm.models.switch_layers import SwitchGLU, _inverse_permutation, _scatter_unsort
 from mlx_vlm.speculative.mtp import _mtp_walk_target_tokens
 from mlx_vlm.speculative.ops.linear import _target_verify_linear, _target_verify_linears
 
@@ -46,6 +53,44 @@ _METAL = mx.metal.is_available() and mx.default_device() == mx.gpu
 class TestQwen4Fusion(unittest.TestCase):
     def setUp(self):
         mx.random.seed(19)
+
+    def test_verifier_releases_submission_inputs_before_forward(self):
+        class Marker:
+            pass
+
+        class Cache:
+            offset = 7
+
+            @property
+            def state(self):
+                raise AssertionError("The verifier must use raw evaluation state.")
+
+            def evaluation_state(self):
+                return Marker()
+
+        submitted = []
+
+        def submit(arrays):
+            submitted.append(ref(arrays[0]))
+
+        hidden = mx.zeros((1, 2, 8))
+
+        def forward(*args, **kwargs):
+            self.assertEqual(len(submitted), 1)
+            self.assertIsNone(submitted[0]())
+            self.assertEqual(kwargs["position_ids"].tolist(), [[7, 8]])
+            return SimpleNamespace(hidden_states=[hidden])
+
+        model = SimpleNamespace(model=SimpleNamespace(fa_idx=0), _rope_deltas=None, _position_ids=None)
+        with (
+            patch.object(mx, "async_eval", new=submit),
+            patch.object(qwen4_language, "_QWEN4_BATCH_INVARIANT_FORWARD", new=forward),
+        ):
+            result, _, transaction = qwen4_language.LanguageModel._speculative_verify(
+                model, mx.zeros((1, 2), dtype=mx.int32), [Cache()]
+            )
+        transaction.abort()
+        self.assertIs(result, hidden)
 
     def assertArrayEqual(self, actual, expected):
         self.assertTrue(mx.array_equal(actual, expected).item())
@@ -96,10 +141,13 @@ class TestQwen4Fusion(unittest.TestCase):
     def test_moe_unsort_weighted_sum_matches_fp32_reference(self):
         scores = mx.softmax(mx.random.normal((2, 17, 8)), axis=-1).astype(mx.bfloat16)
         order = mx.argsort(mx.random.uniform(shape=(scores.size,)))
-        inverse = mx.argsort(order)
+        inverse = _inverse_permutation(order)
+        self.assertArrayEqual(inverse, mx.argsort(order))
         for width in (29, 2048):
             routed = mx.random.normal((*scores.shape, width)).astype(mx.bfloat16)
             sorted_rows = routed.reshape(-1, width)[order]
+            shared = mx.random.normal((*scores.shape[:-1], width)).astype(mx.bfloat16)
+            gate = mx.random.normal((*scores.shape[:-1], 1)).astype(mx.bfloat16)
             expected = (
                 routed.astype(mx.float32) * scores.astype(mx.float32)[..., None]
             ).sum(axis=-2).astype(mx.bfloat16)
@@ -108,6 +156,30 @@ class TestQwen4Fusion(unittest.TestCase):
                 self.assertEqual(actual.shape, (2, 17, width))
                 self.assertEqual(actual.dtype, mx.bfloat16)
                 self.assertRelativeError(actual, expected, 0.001)
+                actual = fused.fused_moe_unsort_weighted_sum(
+                    sorted_rows, indices, scores, shared, gate
+                )
+                self.assertRelativeError(actual, expected + mx.sigmoid(gate) * shared, 0.004)
+
+    @unittest.skipUnless(_METAL, "Requires Metal")
+    def test_decode_moe_fused_epilogue_matches_reference_and_singletons(self):
+        scores = mx.softmax(mx.random.normal((2, 4, 8)), axis=-1).astype(mx.bfloat16)
+        routed = mx.random.normal((*scores.shape, 2048)).astype(mx.bfloat16)
+        shared = mx.random.normal((*scores.shape[:-1], 2048)).astype(mx.bfloat16)
+        gate = mx.random.normal((*scores.shape[:-1], 1)).astype(mx.bfloat16)
+        with patch.object(
+            fused, "_moe_unsort_weighted_sum_kernel", wraps=fused._moe_unsort_weighted_sum_kernel
+        ) as dispatch:
+            actual = fused._decode_moe_epilogue(routed, scores, shared, gate)
+            dispatch.assert_called_once_with(False, True)
+        self.assertRelativeError(actual, fused.moe_epilogue(routed, scores, shared, gate), 0.004)
+        for batch in range(2):
+            for t in range(4):
+                index = (slice(batch, batch + 1), slice(t, t + 1))
+                singleton = fused._decode_moe_epilogue(
+                    routed[index], scores[index], shared[index], gate[index]
+                )
+                self.assertArrayEqual(singleton, actual[index])
 
     @unittest.skipUnless(_METAL, "Requires Metal")
     def test_sorted_moe_prefill_epilogue_preserves_model_routing(self):
@@ -139,32 +211,35 @@ class TestQwen4Fusion(unittest.TestCase):
         _METAL and os.getenv("QWEN4_BENCH_MOE_EPILOGUE") == "1",
         "Set QWEN4_BENCH_MOE_EPILOGUE=1 on a Metal host",
     )
-    def test_benchmark_38_layer_moe_epilogue(self):
-        tokens, routes, width, layers = 4096, 8, 2048, 38
+    def test_benchmark_40_layer_moe_epilogue(self):
+        tokens, routes, width, layers = 4096, 8, 2048, 40
         seed = mx.random.normal((tokens * routes, width)).astype(mx.bfloat16)
         mx.eval(seed)
         cases = []
         for layer in range(layers):
             experts = mx.random.randint(0, 256, (tokens * routes,))
-            inverse = mx.argsort(mx.argsort(experts))
+            order = mx.argsort(experts)
             scores = mx.softmax(mx.random.normal((tokens, routes)), axis=-1).astype(mx.bfloat16)
             sorted_rows = seed + layer / 1024
-            mx.eval(sorted_rows, inverse, scores)
-            cases.append((sorted_rows, inverse, scores))
+            shared = mx.random.normal((tokens, width)).astype(mx.bfloat16)
+            gate = mx.random.normal((tokens, 1)).astype(mx.bfloat16)
+            mx.eval(sorted_rows, order, scores, shared, gate)
+            cases.append((sorted_rows, order, scores, shared, gate))
         del seed
 
-        @mx.compile
-        def weighted_sum(routed, scores):
-            return (routed * scores[..., None]).sum(axis=-2)
+        def baseline(sorted_rows, order, scores, shared, gate):
+            routed = _scatter_unsort(sorted_rows, mx.argsort(order), scores.shape)
+            return fused.moe_epilogue(routed, scores, shared, gate)
 
-        def baseline(sorted_rows, inverse, scores):
-            return weighted_sum(_scatter_unsort(sorted_rows, inverse, scores.shape), scores)
+        def optimized(sorted_rows, order, scores, shared, gate):
+            return fused.fused_moe_unsort_weighted_sum(
+                sorted_rows, _inverse_permutation(order), scores, shared, gate
+            )
 
         def run(epilogue):
             mx.eval([epilogue(*case) for case in cases])
             mx.synchronize()
 
-        optimized = fused.fused_moe_unsort_weighted_sum
         self.assertRelativeError(optimized(*cases[0]), baseline(*cases[0]), 0.006)
         for epilogue in (baseline, optimized):
             run(epilogue)
@@ -176,7 +251,10 @@ class TestQwen4Fusion(unittest.TestCase):
                 run(epilogue)
                 timings[epilogue].append((perf_counter() - start) * 1000)
         before, after = median(timings[baseline]), median(timings[optimized])
-        print(f"T=4096, 38 MoE epilogues: {before:.2f} -> {after:.2f} ms ({1 - after / before:.1%})")
+        print(
+            f"T=4096, 40 MoE epilogues: {before:.2f} -> {after:.2f} ms "
+            f"({1 - after / before:.1%})"
+        )
 
     def test_ple_staging_preserves_mmap_reads_and_ragged_history(self):
         config = SimpleNamespace(
@@ -344,22 +422,117 @@ class TestQwen4Fusion(unittest.TestCase):
                     self.assertArrayEqual(_target_verify_linear(linear, x), singleton)
 
     @unittest.skipUnless(_METAL, "Requires Metal")
+    def test_narrow_gdn_split_k_matches_native_cancellation(self):
+        if (
+            not hasattr(mx.fast, "gather_qmm_swiglu")
+            or not mx.device_info().get("architecture", "").endswith("_g17d")
+        ):
+            self.skipTest("Requires the M5 Ultra BF16 split-K GEMV path")
+
+        weight = mx.zeros((32, 2048), dtype=mx.bfloat16)
+        weight[0, 0] = 1
+        weight[0, 128] = 2 ** -25
+        weight[0, 1024] = -1
+        weight[1, 2047] = 2
+
+        def compare(x, weights, expected):
+            batch, length, _ = x.shape
+            native = mx.concatenate(
+                [
+                    x[b : b + 1, t : t + 1] @ weights.T
+                    for b in range(batch)
+                    for t in range(length)
+                ]
+            ).reshape(batch, length, 32)
+            actual = exact_speculative_verify_weight(weights, x)
+            self.assertIsNotNone(actual)
+            self.assertArrayEqual(native[..., 0], expected)
+            self.assertArrayEqual(actual.view(mx.uint16), native.view(mx.uint16))
+            return actual
+
+        for layout, x_offset, weight_offset, expected in (
+            ("contiguous", 0, 0, 0),
+            ("contiguous", 4, 4, 0),
+            ("contiguous", 1, 0, 2 ** -25),
+            ("contiguous", 0, 1, 2 ** -25),
+            ("pitched_weight", 0, 1, 2 ** -25),
+            ("pitched_weight", 0, 0, 0),
+            ("unaligned_weight_pitch", 0, 0, 2 ** -25),
+            ("pitched_input", 1, 0, 2 ** -25),
+            ("pitched_input", 0, 0, 0),
+            ("pitched_both", 1, 1, 2 ** -25),
+        ):
+            if layout in ("pitched_weight", "pitched_both", "unaligned_weight_pitch"):
+                pitch = 2050 if layout == "unaligned_weight_pitch" else 2052
+                storage = mx.zeros((32, pitch), dtype=weight.dtype)
+                storage[:, weight_offset : weight_offset + 2048] = weight
+                mx.eval(storage)
+                weights = storage[:, weight_offset : weight_offset + 2048]
+            else:
+                storage = mx.concatenate(
+                    (mx.zeros(weight_offset, dtype=weight.dtype), weight.flatten())
+                )
+                mx.eval(storage)
+                weights = storage[weight_offset:].reshape(weight.shape)
+            for batch, length in ((1, 1), (1, 4), (2, 1), (2, 4), (3, 3)):
+                with self.subTest(
+                    batch=batch, length=length, layout=layout,
+                    x_offset=x_offset, weight_offset=weight_offset,
+                ):
+                    row_count = batch * length
+                    last = mx.arange(1, row_count + 1).astype(weight.dtype)
+                    if layout in ("pitched_input", "pitched_both"):
+                        padded = mx.ones((batch, length, 2052), dtype=weight.dtype)
+                        padded[..., x_offset + 2047] = last.reshape(batch, length)
+                        mx.eval(padded)
+                        x = padded[..., x_offset : x_offset + 2048]
+                    else:
+                        flat = mx.ones(x_offset + row_count * 2048, dtype=weight.dtype)
+                        flat[x_offset + 2047 :: 2048] = last
+                        mx.eval(flat)
+                        x = flat[x_offset:].reshape(batch, length, 2048)
+                    actual = compare(
+                        x, weights, mx.full((batch, length), expected, dtype=x.dtype)
+                    )
+                    if layout == "contiguous" and row_count <= 4 and expected == 0:
+                        self.assertArrayEqual(
+                            actual.view(mx.uint16), (x @ weights.T).view(mx.uint16)
+                        )
+
+        # A tile can span batch rows whose input offsets have different alignment.
+        gapped_input = mx.as_strided(
+            mx.contiguous(mx.ones(6 * 2048 + 1, dtype=weight.dtype)),
+            shape=(2, 3, 2048), strides=(3 * 2048 + 1, 2048, 1),
+        )
+        with self.subTest(layout="gapped_batch"):
+            compare(gapped_input, weight, mx.array([[0] * 3, [2 ** -25] * 3], dtype=weight.dtype))
+        with self.subTest(layout="transposed_weight"):
+            compare(gapped_input, mx.contiguous(weight.T).T, mx.zeros((2, 3), dtype=weight.dtype))
+        with self.subTest(layout="strided_columns"):
+            x = mx.contiguous(mx.ones((2, 4, 4096), dtype=weight.dtype))[..., 1::2]
+            compare(x, weight, mx.zeros((2, 4), dtype=weight.dtype))
+
+    @unittest.skipUnless(_METAL, "Requires Metal")
     def test_exact_verify_vector_loads_preserve_singletons_and_tails(self):
         # Include both reduction trees and widths that break vector alignment
         # between rows. Evaluate the flat source before taking offset views.
         for dtype in (mx.bfloat16, mx.float16):
-            for width, outputs in ((128, 17), (131, 13), (515, 3)):
+            for width, outputs in ((128, 17), (131, 13), (515, 3), (2048, 1)):
                 x = mx.random.normal((1 + 4 * width,)).astype(dtype)
                 weights = mx.random.normal((1 + outputs * width,)).astype(dtype)
                 mx.eval(x, weights)
                 x = x[1:].reshape(1, 4, width)
                 weights = weights[1:].reshape(outputs, width)
                 actual = exact_speculative_verify_weight(weights, x)
+                if outputs == 1:
+                    native = mx.concatenate([x[:, t:t + 1] @ weights.T for t in range(4)], axis=1)
+                    self.assertRelativeError(actual, native, 0.008)
                 for t in range(4):
                     row = x[:, t:t + 1]
                     singleton = exact_speculative_verify_weight(weights, row)
                     self.assertArrayEqual(actual[:, t:t + 1], singleton)
-                    self.assertArrayEqual(singleton, row @ weights.T)
+                    if outputs > 1:
+                        self.assertArrayEqual(singleton, row @ weights.T)
 
     @unittest.skipUnless(_METAL, "Requires Metal")
     def test_hyper_connection_fusion_preserves_bfloat16_rounding(self):
@@ -395,28 +568,42 @@ class TestQwen4Fusion(unittest.TestCase):
         layer.eval()
         return layer
 
-    def test_packed_weight_cache_tracks_replacement_and_in_place_updates(self):
-        layer = nn.Sequential(nn.Linear(8, 4, bias=False), nn.Linear(8, 2, bias=False))
-        key_names = set(dict(tree_flatten(layer.parameters())))
+    @unittest.skipUnless(_METAL, "Requires Metal")
+    def test_hc_fused_decode_sees_replaced_and_in_place_weights(self):
+        layer = self._make_hc(256)
+        x = mx.random.normal((1, 1, 8192)).astype(mx.bfloat16)
+        before, _, before_gate = layer(x)
+        mx.eval(before, before_gate)
+        keys = set(dict(tree_flatten(layer.parameters())))
 
-        def packed():
-            return fused._packed_weight(layer, tuple(proj.weight for proj in layer.layers))
+        gate_proj = layer.block_inject_weight
+        down_proj = layer.input_mix_weight_down
+        gate_proj.weight[:, :] = mx.zeros_like(gate_proj.weight)
+        down_proj.weight = mx.zeros_like(down_proj.weight)
+        with patch.object(mx, "export_to_dot", side_effect=AssertionError("HC exported its graph")):
+            mixed, _, gate = layer(x)
+        expected = fused._hyper_connection_reference(layer, x, layer.hc_norm(x), None)
+        self.assertArrayEqual(mixed, expected[0])
+        self.assertArrayEqual(gate, mx.ones_like(gate))
+        self.assertFalse(mx.array_equal(mixed, before).item())
+        self.assertFalse(mx.array_equal(gate, before_gate).item())
+        self.assertEqual(set(dict(tree_flatten(layer.parameters()))), keys)
 
-        before = packed()
-        self.assertIs(packed(), before)
-        first = layer.layers[0]
-        first.weight[0, :] = mx.zeros((8,))
-        updated = packed()
-        self.assertIsNot(updated, before)
-        self.assertArrayEqual(updated[:4], first.weight)
-        mx.eval(updated)
-        first.weight = mx.ones_like(first.weight)
-        after = packed()
-        self.assertIsNot(after, updated)
-        self.assertIs(packed(), after)
-        self.assertArrayEqual(after[:4], first.weight)
-        self.assertEqual(set(dict(tree_flatten(layer.parameters()))), key_names)
-        self.assertNotIn("_packed_input_weight", layer)
+    def test_hc_training_projects_current_traced_weights(self):
+        layer = self._make_hc(256)
+        layer.train()
+        x = mx.random.normal((1, 4, 8192)).astype(mx.bfloat16)
+
+        def loss():
+            mixed, _, gates = layer(x)
+            return mixed.astype(mx.float32).sum() + gates.astype(mx.float32).sum()
+
+        _, gradients = nn.value_and_grad(layer, loss)()
+        gradients = dict(tree_flatten(gradients))
+        for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+            gradient = gradients[f"{name}.weight"]
+            self.assertTrue(mx.all(mx.isfinite(gradient)).item())
+            self.assertTrue(mx.any(gradient != 0).item())
 
     @unittest.skipUnless(_METAL, "Requires Metal")
     def test_hc_simd_and_inject_norm_match_rowwise_reference(self):
@@ -427,11 +614,15 @@ class TestQwen4Fusion(unittest.TestCase):
         verifier = Qwen4ExpBatchInvariantForward()
         x = mx.random.normal((2, 4, 8192)).astype(mx.bfloat16)
         normed = layer.hc_norm(x)
-        mixed, hidden, weights = verifier._hyper_connection(layer, x)
+        with patch.object(mx, "export_to_dot", side_effect=AssertionError("HC exported its graph")):
+            mixed, hidden, weights = verifier._hyper_connection(layer, x)
+            ordinary, _, ordinary_weights = layer(x)
         expected = fused._hyper_connection_reference(layer, x, normed, verifier._linears)
         self.assertArrayEqual(mixed, expected[0])
         self.assertIs(hidden, x)
         self.assertArrayEqual(weights, expected[2])
+        self.assertArrayEqual(ordinary, mixed)
+        self.assertArrayEqual(ordinary_weights, weights)
         for b in range(2):
             for t in range(4):
                 token = x[b:b + 1, t:t + 1]
@@ -447,17 +638,44 @@ class TestQwen4Fusion(unittest.TestCase):
         self.assertArrayEqual(added, expected_hidden + ple)
         self.assertArrayEqual(prepared, norm(expected_hidden + ple))
 
+        injected, inv_rms = fused.inject_and_norm(
+            mixed, hidden, weights, layer.hc_norm, defer_norm=True
+        )
+        self.assertArrayEqual(injected, expected_hidden)
+        self.assertEqual(inv_rms.shape, (2, 4, 4))
+        self.assertEqual(inv_rms.dtype, mx.float32)
+        deferred = verifier._hyper_connection(layer, injected, normed=inv_rms)
+        materialized = verifier._hyper_connection(layer, injected, normed=layer.hc_norm(injected))
+        self.assertArrayEqual(deferred[0], materialized[0])
+        self.assertArrayEqual(deferred[2], materialized[2])
+
+        added, inv_rms = fused.add_and_norm(injected, ple, layer.hc_norm, defer_norm=True)
+        self.assertArrayEqual(added, expected_hidden + ple)
+        deferred = verifier._hyper_connection(layer, added, normed=inv_rms)
+        materialized = verifier._hyper_connection(layer, added, normed=layer.hc_norm(added))
+        self.assertArrayEqual(deferred[0], materialized[0])
+        self.assertArrayEqual(deferred[2], materialized[2])
+
     @unittest.skipUnless(_METAL, "Requires Metal")
-    def test_hc_native_prefill_matches_reference_with_partial_tile(self):
-        for rank, combine in ((256, True), (320, True), (320, False)):
+    def test_hc_native_prefill_matches_reference_with_partial_and_full_tiles(self):
+        for rank, combine, length, batch in (
+            (256, True, 33, 2),
+            (320, True, 33, 2),
+            (320, False, 33, 2),
+            (256, True, 4096, 1),
+        ):
             layer = self._make_hc(rank, combine=combine)
-            x = mx.random.normal((2, 33, 8192)).astype(mx.bfloat16)
+            x = mx.random.normal((batch, length, 8192)).astype(mx.bfloat16)
+            layer.hc_norm.weight = mx.random.normal((8192,)).astype(mx.bfloat16) * 0.01
+            x, inverse = fused.add_and_norm(x, mx.zeros_like(x), layer.hc_norm, defer_norm=True)
             normed = layer.hc_norm(x)
-            with patch.object(fused, "_hc_prefill_up", wraps=fused._hc_prefill_up) as prefill:
-                actual = layer(x)
-                prefill.assert_called_once()
-                layer(x[:, :32])
-                prefill.assert_called_once()
+            prefill = "_hc_nax_projections" if fused._hc_nax_available() else "_hc_prefill_up"
+            with patch.object(fused, prefill, wraps=getattr(fused, prefill)) as dispatch:
+                actual = layer(x, normed=inverse)
+                dispatch.assert_called_once()
+                if length == 33:
+                    layer(x[:, :32])
+                    dispatch.assert_called_once()
             expected = fused._hyper_connection_reference(layer, x, normed, None)
             if combine:
                 mixed, hidden, weights = actual
@@ -466,6 +684,46 @@ class TestQwen4Fusion(unittest.TestCase):
                 self.assertRelativeError(weights, expected[2], 0.004)
             else:
                 self.assertRelativeError(actual, expected, 0.008)
+
+    @unittest.skipUnless(_METAL, "Requires Metal")
+    def test_hc_nax_prefill_reads_odd_offset_inputs_and_weights(self):
+        if not fused._hc_nax_available():
+            self.skipTest("Requires native NAX")
+
+        def offset_view(array):
+            backing = mx.concatenate((mx.zeros((1,), dtype=array.dtype), array.flatten()))
+            view = backing[1:].reshape(array.shape)
+            self.assertEqual(np.asarray(mx.view(view, mx.uint16)).ctypes.data % 16, 2)
+            return view
+
+        layer = self._make_hc(256)
+        layer.hc_norm.weight = mx.random.normal((8192,)).astype(mx.bfloat16) * 0.01
+        hidden = mx.random.normal((1, 33, 8192)).astype(mx.bfloat16)
+        normed = layer.hc_norm(hidden)
+        expected = layer(hidden, normed=normed)
+        mx.eval(expected)
+        for projection in (layer.input_mix_weight_down, layer.input_mix_weight_up, layer.block_inject_weight):
+            projection.weight = offset_view(projection.weight)
+        with patch.object(fused, "_hc_nax_projections", wraps=fused._hc_nax_projections) as dispatch:
+            actual = layer(offset_view(hidden), normed=offset_view(normed))
+            dispatch.assert_called_once()
+        self.assertArrayEqual(actual[0], expected[0])
+        self.assertArrayEqual(actual[2], expected[2])
+
+    def test_hc_native_prefill_gate_reuses_first_down_tile(self):
+        for rank, columns in ((256, 2), (320, 3)):
+            hidden = SimpleNamespace(size=4096 * 8192, shape=(1, 4096, 8192), dtype=mx.bfloat16)
+            up = SimpleNamespace(shape=(8192, rank))
+            down_launch = unittest.mock.Mock(return_value=["activations", "gate"])
+            up_launch = unittest.mock.Mock(return_value=["mixed"])
+            with (
+                patch.object(fused, "_hc_norm_down_nax_kernel", return_value=down_launch),
+                patch.object(fused, "_hc_up_mix_nax_kernel", return_value=up_launch),
+            ):
+                result = fused._hc_nax_projections(hidden, None, None, (None, None), up, [])
+            self.assertEqual(result, ("mixed", "gate"))
+            self.assertEqual(down_launch.call_args.kwargs["grid"], (256 * columns, 64, 1))
+            self.assertEqual(up_launch.call_args.kwargs["grid"], (256 * 32, 128, 1))
 
     @unittest.skipUnless(_METAL, "Requires Metal")
     def test_hc_vector_finish_matches_scalar_bfloat16_rounding(self):
@@ -486,32 +744,203 @@ class TestQwen4Fusion(unittest.TestCase):
             outputs.append(mixed)
         self.assertArrayEqual(*outputs)
 
-    def test_gdn_prefill_packing_is_disabled_by_default(self):
-        layer = nn.Module()
-        layer.eval()
-        with (
-            patch.dict(os.environ),
-            patch.object(fused, "_metal_inference", return_value=True),
-            patch.object(fused, "_packed_weight") as pack,
-        ):
-            os.environ.pop("QWEN4_PACK_GDN_WEIGHTS", None)
-            self.assertIsNone(fused._packed_gdn_inputs(layer, (), mx.zeros((1, 33, 128))))
-        pack.assert_not_called()
-        self.assertFalse(hasattr(layer, "_packed_input_weight"))
-
     @unittest.skipUnless(_METAL, "Requires Metal")
-    def test_gdn_packed_dense_prefill_preserves_projection_order(self):
-        layer = nn.Module()
+    def test_packed_coinputs_share_weights_and_preserve_token_rows(self):
+        for widths in ((256, 1, 512, 512), (8192, 4096, 32, 32), (8192, 512, 512, 640)):
+            with self.subTest(widths=widths):
+                layer = nn.Sequential(*(nn.Linear(2048, width, bias=False) for width in widths))
+                layer.set_dtype(mx.bfloat16)
+                linears = tuple(layer.layers)
+                names = set(dict(tree_flatten(layer.parameters())))
+                x = mx.random.normal((1, 33, 2048)).astype(mx.bfloat16)
+                self.assertIsNone(fused._project_coinputs(layer, linears, x))
+                self.assertFalse(hasattr(layer, "_packed_coinput"))
+                layer.eval()
+                expected = [linear(x) for linear in linears]
+                mx.eval(*expected)
+                verified = fused._project_coinputs(layer, linears, x[:, :4], decode_only=True)
+                self.assertEqual(tuple(y.shape[-1] for y in verified), widths)
+                for t in range(4):
+                    decoded = fused._project_coinputs(layer, linears, x[:, t:t + 1])
+                    for group, single in zip(verified, decoded):
+                        self.assertArrayEqual(
+                            group[:, t:t + 1].view(mx.uint16), single.view(mx.uint16)
+                        )
+                self.assertFalse(hasattr(layer, "_packed_coinput"))
+
+                projected = fused._project_coinputs(layer, linears, x)
+                views, packed, _, _ = layer._packed_coinput
+                self.assertEqual(packed.shape, (sum(widths), 2048))
+                packed_host = np.asarray(packed.view(mx.uint16))
+                offset = 0
+                for view, linear, width in zip(views, linears, widths):
+                    self.assertIs(view, linear.weight)
+                    host_view = np.asarray(view.view(mx.uint16))
+                    self.assertTrue(np.shares_memory(packed_host, host_view))
+                    np.testing.assert_array_equal(packed_host[offset:offset + width], host_view)
+                    offset += width
+                self.assertEqual(set(dict(tree_flatten(layer.parameters()))), names)
+
+                for got, want in zip(projected, expected):
+                    self.assertRelativeError(got, want, 0.006)
+                self.assertIs(layer._packed_coinput[1], packed)
+
+                linears[0].weight = mx.zeros_like(linears[0].weight)
+                replaced = fused._project_coinputs(layer, linears, x[:, :1])
+                self.assertArrayEqual(replaced[0], mx.zeros_like(replaced[0]))
+                self.assertFalse(hasattr(layer, "_packed_coinput"))
+                replaced = fused._project_coinputs(layer, linears, x)
+                self.assertArrayEqual(replaced[0], mx.zeros_like(replaced[0]))
+                self.assertIsNot(layer._packed_coinput[1], packed)
+
+    def test_packed_coinputs_prefill_reuses_storage_on_cpu(self):
+        widths = (16, 1, 32, 32)
+        layer = nn.Sequential(*(nn.Linear(128, width, bias=False) for width in widths))
+        layer.set_dtype(mx.bfloat16)
         layer.eval()
-        projections = tuple(nn.Linear(128, n, bias=False) for n in (256, 128, 32, 32))
-        for proj in projections:
-            proj.weight = proj.weight.astype(mx.bfloat16)
-        x = mx.random.normal((2, 17, 128)).astype(mx.bfloat16)
-        with patch.dict(os.environ, {"QWEN4_PACK_GDN_WEIGHTS": "1"}):
-            packed = fused._packed_gdn_inputs(layer, projections, x)
-            for actual, projection in zip(packed, projections):
-                self.assertRelativeError(actual, projection(x), 0.006)
-            self.assertIsNone(fused._packed_gdn_inputs(layer, projections, x[:, :4]))
+        linears = tuple(layer.layers)
+        x = mx.random.normal((1, 33, 128)).astype(mx.bfloat16)
+        expected = tuple(linear(x) for linear in linears)
+        with patch.object(fused, "_metal_inference", return_value=True):
+            for actual, reference in zip(fused._project_coinputs(layer, linears, x), expected):
+                self.assertRelativeError(actual, reference, 0.006)
+            _, packed, _, _ = layer._packed_coinput
+            packed_host = np.asarray(packed.view(mx.uint16))
+            for linear in linears:
+                self.assertTrue(np.shares_memory(packed_host, np.asarray(linear.weight.view(mx.uint16))))
+            fused._project_coinputs(layer, linears, x)
+            self.assertIs(layer._packed_coinput[1], packed)
+            linears[0].weight = linears[0].weight.astype(mx.float32)
+            self.assertIsNone(fused._project_coinputs(layer, linears, x))
+            self.assertFalse(hasattr(layer, "_packed_coinput"))
+
+    def test_packed_coinputs_release_stale_allocation_on_single_token(self):
+        def verify_live_weights(weights, x):
+            self.assertIsNone(stale())
+            return tuple(x @ weight.T for weight in weights)
+
+        with (
+            patch.object(fused, "_metal_inference", return_value=True),
+            patch.object(
+                fused, "exact_speculative_verify_weights", side_effect=verify_live_weights
+            ),
+        ):
+            for replacement in ("new wrappers", "slice assignment", "new dtype"):
+                with self.subTest(replacement=replacement):
+                    layer = nn.Sequential(
+                        nn.Linear(128, 16, bias=False), nn.Linear(128, 32, bias=False)
+                    )
+                    layer.set_dtype(mx.bfloat16)
+                    layer.eval()
+                    linears = tuple(layer.layers)
+                    x = mx.ones((1, 33, 128), dtype=mx.bfloat16)
+                    mx.eval(fused._project_coinputs(layer, linears, x))
+                    stale = ref(layer._packed_coinput[1])
+                    self.assertIsNotNone(stale())
+
+                    for linear in linears:
+                        if replacement == "slice assignment":
+                            weight = linear.weight
+                            weight[:] = mx.zeros_like(weight)
+                            self.assertIs(linear.weight, weight)
+                        elif replacement == "new wrappers":
+                            linear.weight = mx.zeros_like(linear.weight)
+                        else:
+                            linear.weight = linear.weight.astype(mx.float16)
+                    mx.eval(*(linear.weight for linear in linears))
+
+                    single = x[:, :1]
+                    if replacement == "new dtype":
+                        single = single.astype(mx.float16)
+                    result = fused._project_coinputs(layer, linears, single)
+                    self.assertFalse(hasattr(layer, "_packed_coinput"))
+                    self.assertIsNone(stale())
+                    if replacement == "new dtype":
+                        self.assertIsNone(result)
+                    else:
+                        for output in result:
+                            self.assertArrayEqual(output, mx.zeros_like(output))
+
+    def test_packed_coinputs_use_slice_assigned_weights(self):
+        layer = nn.Sequential(nn.Linear(128, 16, bias=False), nn.Linear(128, 32, bias=False))
+        layer.set_dtype(mx.bfloat16)
+        layer.eval()
+        linears = tuple(layer.layers)
+        x = mx.ones((1, 33, 128), dtype=mx.bfloat16)
+        with ExitStack() as stack:
+            if not _METAL:
+                stack.enter_context(patch.object(fused, "_metal_inference", return_value=True))
+                stack.enter_context(patch.object(
+                    fused, "exact_speculative_verify_weights",
+                    side_effect=lambda weights, x: tuple(x @ w.T for w in weights),
+                ))
+            with patch.object(mx, "eval", side_effect=AssertionError("decode repacked weights")):
+                self.assertIsNotNone(fused._project_coinputs(layer, linears, x[:, :1]))
+            self.assertFalse(hasattr(layer, "_packed_coinput"))
+            fused._project_coinputs(layer, linears, x)
+            _, packed, _, _ = layer._packed_coinput
+
+            weight = linears[0].weight
+            weight[:] = mx.zeros_like(weight)
+            self.assertIs(linears[0].weight, weight)
+            for inputs in (x[:, :1], x):
+                result = fused._project_coinputs(layer, linears, inputs)
+                self.assertArrayEqual(result[0], mx.zeros_like(result[0]))
+                self.assertRelativeError(result[1], linears[1](inputs), 0.006)
+            self.assertIsNot(layer._packed_coinput[1], packed)
+            self.assertTrue(np.shares_memory(
+                np.asarray(layer._packed_coinput[1].view(mx.uint16)),
+                np.asarray(linears[0].weight.view(mx.uint16)),
+            ))
+
+    def test_eval_packed_coinputs_input_grad_and_weight_vjp(self):
+        def mock_kernel(*, inputs, **_):
+            x, *weights = inputs
+            return [mx.stop_gradient(x @ weight.T) for weight in weights]
+
+        def launch(weights, x):
+            widths = tuple(weight.shape[0] for weight in weights)
+            return exact_verify._dense_verify_projection(x.shape, x.dtype, widths)(x, *weights)
+
+        with ExitStack() as stack:
+            if not _METAL:
+                exact_verify._dense_verify_projection.cache_clear()
+                stack.callback(exact_verify._dense_verify_projection.cache_clear)
+                stack.enter_context(patch.object(fused, "_metal_inference", return_value=True))
+                stack.enter_context(patch.object(fused, "exact_speculative_verify_weights", launch))
+                stack.enter_context(patch.object(exact_verify, "_dense_verify_kernel", return_value=mock_kernel))
+
+            def reference(x, *weights):
+                return [x @ weight.T for weight in weights]
+
+            for length in (1, 4, 33):
+                layer = nn.Sequential(nn.Linear(128, 16, bias=False), nn.Linear(128, 32, bias=False))
+                layer.set_dtype(mx.bfloat16)
+                layer.eval()
+                linears = tuple(layer.layers)
+                x = mx.ones((1, length, 128), dtype=mx.bfloat16)
+
+                def loss(project, x):
+                    return sum(out.astype(mx.float32).sum() for out in project(x))
+
+                expected = mx.grad(lambda arg: loss(lambda x: tuple(w(x) for w in linears), arg))(x)
+                for warmed in (False, True):
+                    with self.subTest(length=length, warmed=warmed):
+                        if warmed:
+                            prefill = mx.broadcast_to(x[:, :1], (1, 33, 128))
+                            mx.eval(fused._project_coinputs(layer, linears, prefill))
+                        actual = mx.grad(lambda arg: loss(
+                            lambda x: fused._project_coinputs(layer, linears, x), arg,
+                        ))(x)
+                        self.assertRelativeError(actual, expected, 0.01)
+
+                if length <= 4:
+                    params = [x, *(linear.weight for linear in linears)]
+                    cotangents = [mx.ones_like(out) for out in reference(*params)]
+                    _, actual = mx.vjp(lambda x, *weights: launch(weights, x), params, cotangents)
+                    _, expected = mx.vjp(reference, params, cotangents)
+                    for actual_grad, expected_grad in zip(actual, expected):
+                        self.assertArrayEqual(actual_grad, expected_grad)
 
     @unittest.skipUnless(_METAL, "Requires Metal")
     def test_index_pool_norm_handles_pitched_keys_and_ragged_starts(self):
@@ -533,10 +962,9 @@ class TestQwen4Fusion(unittest.TestCase):
         _METAL and os.getenv("QWEN4_BENCH_HC") == "1",
         "Set QWEN4_BENCH_HC=1 on a Metal host",
     )
-    def test_benchmark_48_layer_hc_cycle(self):
-        # Synthetic BF16 weights for 48 layers at rank 320. Treat each HC
-        # output as its branch so graph evaluation includes the full cycle.
-        hcs = [self._make_hc(320) for _ in range(96)]
+    def test_benchmark_81_hc_blocks(self):
+        # Use the HC output as the branch input in the synthetic cycle.
+        hcs = [self._make_hc(256, combine=index < 80) for index in range(81)]
         mx.eval([layer.parameters() for layer in hcs])
         verifier = Qwen4ExpBatchInvariantForward()
 
@@ -544,25 +972,32 @@ class TestQwen4Fusion(unittest.TestCase):
             normed = None
             for index, hc in enumerate(hcs):
                 if optimized:
-                    mixed, hidden, weights = (
+                    result = (
                         hc(x, normed=normed) if linears is None
                         else verifier._hyper_connection(hc, x, normed=normed)
                     )
-                    next_norm = hcs[index + 1].hc_norm if index + 1 < len(hcs) else None
-                    x, normed = fused.inject_and_norm(mixed, hidden, weights, next_norm)
                 else:
-                    mixed, hidden, weights = fused._hyper_connection_reference(
+                    result = fused._hyper_connection_reference(
                         hc, x, hc.hc_norm(x), linears
                     )
+                if index == len(hcs) - 1:
+                    x = result
+                    break
+                mixed, hidden, weights = result
+                if optimized:
+                    x, normed = fused.inject_and_norm(
+                        mixed, hidden, weights, hcs[index + 1].hc_norm, defer_norm=True
+                    )
+                else:
                     x = fused.inject(mixed, hidden, weights)
-                if (index + 1) % 24 == 0 and index + 1 < len(hcs):
+                if (index + 1) % 24 == 0:
                     mx.async_eval(x, normed)
             mx.eval(x)
             return x
 
         print(f"Device {mx.device_info()}")
         for length, mode, linears in (
-            (4, "decode", None), (4, "verify", verifier._linears), (4096, "prefill", None)
+            (1, "decode", None), (4, "verify", verifier._linears), (4096, "prefill", None)
         ):
             x = mx.random.normal((1, length, 8192)).astype(mx.bfloat16)
             mx.eval(x)
@@ -577,31 +1012,6 @@ class TestQwen4Fusion(unittest.TestCase):
                     timings[optimized].append((perf_counter() - start) * 1000)
             before, after = median(timings[False]), median(timings[True])
             print(f"T={length} {mode}: {before:.2f} -> {after:.2f} ms ({1 - after / before:.1%})")
-
-        packed = [
-            fused._packed_weight(
-                hc, (hc.input_mix_weight_down.weight, hc.block_inject_weight.weight), pad=28
-            )
-            for hc in hcs
-        ]
-        weights = {352: packed, 324: [weight[:324] for weight in packed]}
-        mx.eval(*weights.values())
-
-        def project_down(width):
-            mx.eval([x @ weight.T for weight in weights[width]])
-
-        for width in weights:
-            project_down(width)
-        timings = {width: [] for width in weights}
-        for repeat in range(5):
-            for width in ((324, 352) if repeat % 2 else (352, 324)):
-                start = perf_counter()
-                project_down(width)
-                timings[width].append((perf_counter() - start) * 1000)
-        print(
-            "T=4096 packed down across 96 HC blocks: "
-            + ", ".join(f"N={width} {median(timings[width]):.2f} ms" for width in (324, 352))
-        )
 
     def test_fused_gate_up_requires_opt_in(self):
         verifier = Qwen3_5BatchInvariantForward()
@@ -649,15 +1059,22 @@ class TestQwen4Fusion(unittest.TestCase):
     def test_fused_gdn_preparation_and_gated_norm(self):
         conv = nn.Conv1d(8192, 8192, 4, groups=8192, bias=False)
         conv.weight = conv.weight.astype(mx.bfloat16)
-        for length in (1, 4, 17):
-            conv_input = mx.random.normal((2, length + 3, 8192)).astype(mx.bfloat16)
+        for length in (1, 2, 4, 17, 33):
+            state = mx.random.normal((2, 3, 8192)).astype(mx.bfloat16)
+            qkv = mx.random.normal((2, length + 2, 8192)).astype(mx.bfloat16)[:, 1:-1]
+            conv_input = mx.concatenate((state, qkv), axis=1)
             a, b = (mx.random.normal((2, length, 32)).astype(mx.bfloat16) for _ in range(2))
             a_log = mx.random.normal((32,)).astype(mx.bfloat16)
             bias = mx.random.normal((32,)).astype(mx.bfloat16)
             expected = fused._prepare_gdn_reference(conv(conv_input), a, b, a_log, bias)
-            actual = fused.prepare_gdn(conv_input, conv, a, b, a_log, bias)
+            with patch.object(
+                mx, "concatenate", side_effect=AssertionError("GDN QKV was copied")
+            ):
+                actual = fused.prepare_gdn(state, conv, a, b, a_log, bias, qkv=qkv)
             for output, reference, bound in zip(actual, expected, (0.006, 0.006, 0.004, 1e-5, 1e-5)):
                 self.assertRelativeError(output, reference, bound)
+            for output, legacy in zip(actual, fused.prepare_gdn(conv_input, conv, a, b, a_log, bias)):
+                self.assertArrayEqual(output, legacy)
             x, gate = actual[2], mx.random.normal(actual[2].shape).astype(mx.bfloat16)
             for sigmoid in (True, False):
                 weight = mx.random.normal((128,)).astype(mx.bfloat16)
@@ -668,6 +1085,174 @@ class TestQwen4Fusion(unittest.TestCase):
                 normalized = mx.fast.rms_norm(x, weight, module.eps)
                 expected = fused._rms_gate_reference(sigmoid)(normalized, gate).astype(x.dtype)
                 self.assertArrayEqual(fused.gated_rms_norm(module, x, gate), expected)
+
+    def test_gdn_split_cache_window_matches_contiguous_and_ragged_updates(self):
+        state = mx.arange(2 * 3 * 8).reshape(2, 3, 8).astype(mx.bfloat16)
+        for length in (1, 2, 3, 4, 33):
+            qkv = (100 + mx.arange(2 * length * 8)).reshape(2, length, 8).astype(mx.bfloat16)
+            original = mx.concatenate((state, qkv), axis=1)
+            for lengths in (None, mx.array([-1, length + 1]), mx.array([1, length - 1])):
+                old, new = ArraysCache(size=2), ArraysCache(size=2)
+                old[0] = new[0] = state
+                old.lengths = new.lengths = lengths
+                old.update_window(0, original, 3, lengths=lengths)
+                fused._update_gdn_conv_state(new, state, qkv)
+                self.assertArrayEqual(new[0], old[0])
+
+        qkv = mx.full((2, 4, 8), 7, dtype=mx.bfloat16)
+        original = mx.concatenate((state, qkv), axis=1)
+        for accepted in ([0, 4], [1, 3], [2, 2]):
+            old, new = ArraysCache(size=2), ArraysCache(size=2)
+            old[0] = new[0] = state
+            old.start_speculation(4)
+            new.start_speculation(4)
+            old.update_window(0, original, 3)
+            fused._update_gdn_conv_state(new, state, qkv)
+            old.commit_speculation(accepted)
+            new.commit_speculation(accepted)
+            self.assertArrayEqual(new[0], old[0])
+
+    def test_gdn_forward_dispatches_all_speculative_widths(self):
+        layer = Qwen4ExpGatedDeltaNet(
+            SimpleNamespace(
+                hidden_size=32,
+                linear_num_value_heads=1,
+                linear_num_key_heads=1,
+                linear_key_head_dim=32,
+                linear_value_head_dim=32,
+                linear_conv_kernel_dim=4,
+                rms_norm_eps=1e-6,
+                output_gate_type="sigmoid",
+            )
+        ).eval()
+        cache = ArraysCache(size=2)
+        with patch.object(
+            cache, "update_gdn_replay", side_effect=lambda _q, _k, v, *_a, **_kw: v
+        ) as replay:
+            for width in range(1, 5):
+                with self.subTest(width=width):
+                    cache.start_speculation(width)
+                    mx.eval(layer(mx.ones((1, width, 32)), cache=cache))
+                    self.assertEqual(replay.call_args.args[0].shape[1], width)
+                    cache.abort_speculation()
+            replay.reset_mock()
+            mx.eval(layer(mx.ones((1, 1, 32)), cache=cache))
+            replay.assert_not_called()
+
+    def test_gdn_replay_launches_mixed_width_history_on_host(self):
+        from mlx_vlm.models.qwen4_exp import gdn_replay
+
+        for batch in (1, 3):
+            with self.subTest(batch=batch):
+                window = 32
+                initial = mx.zeros((batch, 32, 128, 128), dtype=mx.float32)
+                replay = gdn_replay.GDNReplay(initial, window)
+                history = [[] for _ in range(batch)]
+                compacted = False
+                flushed = False
+
+                def kernel(chunks, batched, flush):
+                    def launch(*, inputs, template, output_shapes, output_dtypes, **_):
+                        nonlocal compacted, flushed
+                        tokens = dict(template)["TOKENS"]
+                        q = inputs[2 + chunks if chunks else 1]
+                        markers = q[:, :, 0, 0].astype(mx.uint32)
+                        row_ids = [marker[0] // 256 for marker in markers.tolist()]
+                        seen = [[] for _ in row_ids]
+                        if chunks:
+                            metadata = inputs[1].tolist()
+                            self.assertEqual(len(metadata), chunks * (2 if batched else 1))
+                            start = 0
+                            for index, end in enumerate(metadata[:chunks]):
+                                records = inputs[2 + index]
+                                compacted |= records.shape[-2] > 4
+                                if batched:
+                                    self.assertEqual(metadata[chunks + index], records.shape[-2])
+                                    chunk = records[:, : end - start, 0].tolist()
+                                else:
+                                    chunk = [records[: end - start, 0].tolist()]
+                                for row, values in zip(seen, chunk):
+                                    row.extend(values)
+                                start = end
+                        for index, row in enumerate(row_ids):
+                            self.assertEqual(seen[index], history[row])
+                            self.assertEqual(flush, len(seen[index]) + tokens > window)
+                        flushed |= flush
+                        y = mx.zeros(output_shapes[-2], dtype=output_dtypes[-2])
+                        shape = output_shapes[-1]
+                        tags = markers[:, :, None] if batched else markers.reshape(tokens, 1)
+                        result = [y, mx.broadcast_to(tags, shape)]
+                        return [inputs[0], *result] if flush else result
+
+                    return launch
+
+                with (
+                    patch.object(
+                        gdn_replay, "_kernel",
+                        side_effect=lambda _v, flush, _m, chunks, _s, batched: kernel(chunks, batched, flush),
+                    ),
+                    patch.object(
+                        gdn_replay, "_projected_kernel",
+                        side_effect=lambda _m, chunks, batched, _g: kernel(chunks, batched, False),
+                    ),
+                ):
+                    for step, width in enumerate((4, 2, 3, 1) * 10):
+                        marks = mx.arange(width)[None] + mx.arange(batch)[:, None] * 256
+                        marks = marks + 4 * step
+                        q = mx.broadcast_to(
+                            marks[:, :, None, None], (batch, width, 16, 128)
+                        ).astype(mx.float16)
+                        v = mx.zeros((batch, width, 32, 128), dtype=q.dtype)
+                        coefficients = mx.ones(v.shape[:3], dtype=mx.float32)
+                        output = replay.verify(q, q, v, coefficients, coefficients)
+                        self.assertEqual(output.shape, v.shape)
+                        if step == 5:
+                            replay.abort()
+                            continue
+                        lengths = [1] * batch
+                        if step == 4:
+                            lengths = [0] * batch
+                        elif step == 24 and batch == 3:
+                            lengths = [2, 1, 0]
+                        replay.commit(lengths)
+                        if any(lengths):
+                            for row, (values, keep) in enumerate(zip(marks.tolist(), lengths)):
+                                if len(history[row]) + width > window:
+                                    history[row] = []
+                                history[row].extend(values[:keep])
+                        self.assertEqual(replay.lengths, tuple(map(len, history)))
+                self.assertTrue(compacted)
+                self.assertTrue(flushed)
+
+    def test_qsa_pool_hook_and_external_gate(self):
+        gate = mx.arange(40).reshape(2, 5, 4).astype(mx.bfloat16) / 20 - 1
+        attention_out = mx.arange(40).reshape(2, 2, 5, 2).astype(mx.bfloat16)
+        pos = mx.zeros((2, 5), dtype=mx.int32)
+        selection = SimpleNamespace(selected_blocks=None, query_ends=None, left_padding=None)
+        attention = SimpleNamespace(
+            scale=1.0,
+            indexer=SimpleNamespace(compress_ratio=4),
+            _prepare_projected_qkv=lambda *args: (attention_out,) * 3 + (gate, None),
+        )
+        with patch.object(
+            qwen4_language, "dispatch_qsa_attention", return_value=attention_out,
+        ) as dispatch:
+            actual = Qwen4ExpAttention._attend_indexed(
+                attention, (gate,) * 3, selection, None, pos, None, None
+            )
+        self.assertIsNone(dispatch.call_args.kwargs["gate"])
+        expected = attention_out.transpose(0, 2, 1, 3).reshape(2, 5, 4) * mx.sigmoid(gate)
+        self.assertArrayEqual(actual, expected)
+
+        norm, rotary = object(), object()
+        indexer = SimpleNamespace(compress_ratio=4, k_layernorm=norm, rotary_emb=rotary, training=False)
+        keys = mx.ones((1, 4, 8))
+        pos = mx.zeros((1, 1), dtype=mx.int32)
+        expected = mx.ones((1, 1, 1, 8))
+        with patch.object(qwen4_language, "_fuse_decode_index_blocks", return_value=expected) as pool:
+            actual = Qwen4ExpQSAIndexer._pool_keys(indexer, None, keys, pos, None, (1,), True)
+            pool.assert_called_once_with(None, keys, pos, None, (0,), (1,), 1, 4, norm, rotary, training=False)
+        self.assertIs(actual, expected)
 
     @unittest.skipUnless(_METAL and hasattr(mx.fast, "gated_delta_update"), "Requires native Metal GDN")
     def test_native_prefill_and_snapshot_decode(self):

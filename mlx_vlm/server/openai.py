@@ -42,9 +42,13 @@ from .cluster_types import GenerationProgress, PromptProgress
 from .generation import (
     run_with_request_handle,
     GenerationMetrics,
+    GenerationWorkerUnavailable,
     PromptTooLongError,
+    ResponseGenerator,
     _build_metrics_envelope,
+    _chat_preprocessing,
     _count_prompt_tokens,
+    get_configured_context_limit,
 )
 from .request_normalization import (
     _chat_message_to_prompt,
@@ -106,6 +110,7 @@ logger = logging.getLogger("mlx_vlm.server")
 
 _INHERIT_ADAPTER = None
 get_cached_model = None
+_get_generation_resources = None
 _build_gen_args = None
 _read_tenant_id = None
 _preflight_stream_context_budget = None
@@ -242,6 +247,19 @@ def _adapter_path_or_inherit(request):
     )
 
 
+def _bypass_cache(request, header):
+    return (
+        request is not None
+        and request.headers.get(header, "").strip().lower() == "bypass"
+    )
+
+
+async def _load_generation_resources(model_path, adapter_path):
+    return await asyncio.to_thread(
+        _get_generation_resources, get_cached_model, model_path, adapter_path
+    )
+
+
 def _decode_input_audio_data(input_audio: InputAudio):
     data = input_audio["data"]
     if not isinstance(data, str):
@@ -326,6 +344,7 @@ def _chat_usage_chunk(
 def register_routes(app, deps):
     global _INHERIT_ADAPTER
     global get_cached_model, _build_gen_args, _read_tenant_id
+    global _get_generation_resources
     global _preflight_stream_context_budget, _split_thinking
     global _count_thinking_tag_tokens, _make_logprob_content
     global generate, stream_generate, apply_chat_template
@@ -333,6 +352,7 @@ def register_routes(app, deps):
 
     _INHERIT_ADAPTER = deps.INHERIT_ADAPTER
     get_cached_model = deps.get_cached_model
+    _get_generation_resources = deps.get_generation_resources
     generate = deps.generate
     stream_generate = deps.stream_generate
     apply_chat_template = deps.apply_chat_template
@@ -781,12 +801,11 @@ async def responses_input_tokens_endpoint(request: Request):
         _ensure_effective_input(chat_messages, images=images)
 
         # Keep health/progress polling responsive; MLX loads on its owner thread.
-        model, processor, config = await asyncio.to_thread(
-            get_cached_model,
+        resources = await _load_generation_resources(
             openai_request.model,
             _adapter_path_or_inherit(openai_request),
         )
-        del model
+        processor, config, worker = resources.processor, resources.config, resources.worker
         chat_tools, _ = _response_tool_registry(openai_request.tools)
         gen_args = _build_gen_args(
             openai_request, processor, tenant_id=_read_tenant_id(request)
@@ -802,9 +821,9 @@ async def responses_input_tokens_endpoint(request: Request):
             tools=chat_tools or None,
             **template_kwargs,
         )
-        if runtime.response_generator is not None:
+        if worker is not None:
             raw_inputs = await asyncio.to_thread(
-                runtime.response_generator._cpu_preprocess,
+                worker._cpu_preprocess,
                 formatted_prompt,
                 images if images else None,
                 None,
@@ -834,19 +853,18 @@ async def responses_compact_endpoint(http_request: Request, request: CompactRequ
         model=request.model,
         tenant=tenant,
     )
-    model, processor, config = await asyncio.to_thread(
-        get_cached_model, request.model, _adapter_path_or_inherit(request)
+    resources = await _load_generation_resources(
+        request.model, _adapter_path_or_inherit(request)
     )
     result = await compaction.compact_response_context(
         request,
         context.items,
-        model,
-        processor,
-        config,
+        resources,
         tenant,
         build_gen_args=_build_gen_args,
         apply_chat_template=apply_chat_template,
         generate=generate,
+        bypass_apc_cache=_bypass_cache(http_request, "x-apc-cache"),
         covered=context.covered,
     )
     output = (
@@ -904,21 +922,24 @@ def _response_stream_error(exc, response):
     )
 
 
-async def _responses_compaction_trigger(request, items, tenant, covered=frozenset()):
+async def _responses_compaction_trigger(
+    request, items, tenant, covered=frozenset(), *, bypass_apc_cache=False
+):
     """Return a single opaque item, with progress while a summary is running."""
-    model, processor, config = await asyncio.to_thread(
-        get_cached_model, request.model, _adapter_path_or_inherit(request)
+    resources = await _load_generation_resources(
+        request.model, _adapter_path_or_inherit(request)
     )
     compact_request = CompactRequest(
         **{**request.model_dump(), "stream": False, "max_output_tokens": 1024}
     )
-    args = (compact_request, items, model, processor, config, tenant)
+    args = (compact_request, items, resources, tenant)
     options = dict(
         build_gen_args=_build_gen_args,
         apply_chat_template=apply_chat_template,
         generate=generate,
         covered=covered,
         allow_oversized=True,
+        bypass_apc_cache=bypass_apc_cache,
     )
     pending = OpenAIResponse(
         id=f"resp_{uuid.uuid4().hex}",
@@ -1099,37 +1120,38 @@ async def responses_endpoint(request: Request):
             + current_input_items
         )
         tenant = _read_tenant_id(request)
+        bypass_apc_cache = _bypass_cache(request, "x-apc-cache")
         context = compaction.resolve_context(
             prompt_items, model=openai_request.model, tenant=tenant
         )
         prompt_items, triggered = compaction.split_trigger(context.items)
         if triggered:
             return await _responses_compaction_trigger(
-                openai_request, prompt_items, tenant, context.covered
+                openai_request, prompt_items, tenant, context.covered,
+                bypass_apc_cache=bypass_apc_cache,
             )
         compaction_output = []
         deferred_compaction = bool(
             openai_request.stream and openai_request.context_management
         )
         compaction_args = None
+        resources = None
         if openai_request.context_management:
-            model, processor, config = await asyncio.to_thread(
-                get_cached_model,
+            resources = await _load_generation_resources(
                 openai_request.model,
                 _adapter_path_or_inherit(openai_request),
             )
             compaction_args = (
                 openai_request,
                 prompt_items,
-                model,
-                processor,
-                config,
+                resources,
                 tenant,
             )
         compaction_options = dict(
             build_gen_args=_build_gen_args,
             apply_chat_template=apply_chat_template,
             generate=generate,
+            bypass_apc_cache=bypass_apc_cache,
             automatic=True,
             covered=context.covered,
         )
@@ -1165,12 +1187,14 @@ async def responses_endpoint(request: Request):
         )
         _ensure_effective_input(chat_messages, images=images)
 
-        # Get model, processor, config - loading if necessary
-        model, processor, config = await asyncio.to_thread(
-            get_cached_model,
-            openai_request.model,
-            _adapter_path_or_inherit(openai_request),
-        )
+        if resources is None:
+            resources = await _load_generation_resources(
+                openai_request.model, _adapter_path_or_inherit(openai_request)
+            )
+        model, processor, config = resources.model, resources.processor, resources.config
+        worker = resources.worker
+        vision_cache = resources.vision_cache
+        apc_manager = resources.apc_manager
 
         chat_tools, tool_registry = _response_tool_registry(openai_request.tools)
         tool_parser_type = _infer_tool_parser_from_processor(
@@ -1184,6 +1208,7 @@ async def responses_endpoint(request: Request):
             )
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
+        gen_args.bypass_apc_cache = bypass_apc_cache
         if chat_tools and tool_module is not None:
             gen_args.skip_special_tokens = False
         if output_limit is not None:
@@ -1267,6 +1292,7 @@ async def responses_endpoint(request: Request):
                     images=images if images else None,
                     audio=None,
                     args=gen_args,
+                    worker=worker,
                 )
 
             async def stream_generator():
@@ -1330,6 +1356,7 @@ async def responses_endpoint(request: Request):
                             images=images or None,
                             audio=None,
                             args=gen_args,
+                            worker=worker,
                         )
 
                     for index, item in enumerate(compaction_output):
@@ -1481,10 +1508,9 @@ async def responses_endpoint(request: Request):
                     reasoning_item_id = f"rs_{uuid.uuid4().hex}"
                     streamed_reasoning = ""
 
-                    if runtime.response_generator is not None:
+                    if worker is not None:
                         # generate() blocks on _cpu_preprocess + queue.get;
                         # offload so concurrent handlers preprocess in parallel.
-                        worker = runtime.response_generator
                         ctx, token_iter = await run_with_request_handle(
                             request, worker,
                             lambda: continuation.start_generation(
@@ -1573,8 +1599,8 @@ async def responses_endpoint(request: Request):
                             processor=processor,
                             prompt=formatted_prompt,
                             image=images,
-                            vision_cache=runtime.model_cache.get("vision_cache"),
-                            apc_manager=runtime.apc_manager,
+                            vision_cache=vision_cache,
+                            apc_manager=apc_manager,
                             args=gen_args,
                             **kwargs,
                         )
@@ -1765,7 +1791,7 @@ async def responses_endpoint(request: Request):
                         stream=True,
                         backend=(
                             "continuous_batching"
-                            if runtime.response_generator is not None
+                            if worker is not None
                             else "generate"
                         ),
                         prompt_tokens=usage_stats["input_tokens"],
@@ -1882,10 +1908,7 @@ async def responses_endpoint(request: Request):
                 metrics = GenerationMetrics()
                 finish_reason = None
 
-                if runtime.response_generator is not None:
-
-                    worker = runtime.response_generator
-
+                if worker is not None:
                     def _blocking_resp():
                         metrics = GenerationMetrics()
                         ctx_, ti = worker.generate(
@@ -1925,8 +1948,8 @@ async def responses_endpoint(request: Request):
                         prompt=formatted_prompt,
                         image=images,
                         verbose=logger.isEnabledFor(logging.DEBUG),
-                        vision_cache=runtime.model_cache.get("vision_cache"),
-                        apc_manager=runtime.apc_manager,
+                        vision_cache=vision_cache,
+                        apc_manager=apc_manager,
                         **gen_args.to_generate_kwargs(),
                         **kwargs,
                     )
@@ -2012,7 +2035,7 @@ async def responses_endpoint(request: Request):
                     stream=False,
                     backend=(
                         "continuous_batching"
-                        if runtime.response_generator is not None
+                        if worker is not None
                         else "generate"
                     ),
                     prompt_tokens=prompt_tokens,
@@ -2043,6 +2066,8 @@ async def responses_endpoint(request: Request):
                 mx.clear_cache()
                 gc.collect()
                 raise HTTPException(status_code=400, detail=str(e))
+            except GenerationWorkerUnavailable:
+                raise
             except Exception as e:
                 runtime.metrics.record_failure(
                     endpoint="/responses",
@@ -2113,34 +2138,40 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             else _INHERIT_ADAPTER
         )
 
+        bypass_apc_cache = _bypass_cache(http_request, "x-apc-cache")
         compacted_context = None
+        resources = None
+        prepared_chat_inputs = {}
         if request.context_management != []:
             _prepare_chat_tool_choice([], request.tools, request.tool_choice)
-            model, processor, config = await asyncio.to_thread(
-                get_cached_model, request.model, adapter_path
+            resources = await _load_generation_resources(
+                request.model, adapter_path
             )
             if request.context_management or (
-                compaction._context_limit(config, required=False) is not None
+                compaction._context_limit(resources.config, required=False) is not None
                 and all(
                     compaction.supports_content(message.content)
                     for message in request.messages
                 )
             ):
-                result = await compaction.compact_response_context(
-                    request,
-                    [
-                        {**message.model_dump(exclude_none=True), "type": "message"}
-                        for message in request.messages
-                    ],
-                    model,
-                    processor,
-                    config,
-                    _read_tenant_id(http_request),
-                    build_gen_args=_build_gen_args,
-                    apply_chat_template=apply_chat_template,
-                    generate=generate,
-                    automatic=True,
-                )
+                token = _chat_preprocessing.set(prepared_chat_inputs)
+                try:
+                    result = await compaction.compact_response_context(
+                        request,
+                        [
+                            {**message.model_dump(exclude_none=True), "type": "message"}
+                            for message in request.messages
+                        ],
+                        resources,
+                        _read_tenant_id(http_request),
+                        build_gen_args=_build_gen_args,
+                        apply_chat_template=apply_chat_template,
+                        generate=generate,
+                        bypass_apc_cache=bypass_apc_cache,
+                        automatic=True,
+                    )
+                finally:
+                    _chat_preprocessing.reset(token)
                 compacted_context = result
                 if result.changed:
                     request = request.model_copy(
@@ -2181,8 +2212,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 _chat_message_to_prompt(message.model_dump(exclude_none=True))
             )
 
-        stable_messages = compaction.with_transient_context(
-            processed_messages, request, include_suffix=False
+        stable_messages = (
+            compaction.with_transient_context(processed_messages, request, include_suffix=False)
+            if request.transient_context else None
         )
         processed_messages = compaction.with_transient_context(
             processed_messages, request
@@ -2197,9 +2229,10 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             request.tool_choice,
         )
 
-        model, processor, config = await asyncio.to_thread(
-            get_cached_model, request.model, adapter_path
-        )
+        if resources is None:
+            resources = await _load_generation_resources(request.model, adapter_path)
+        model, processor, config = resources.model, resources.processor, resources.config
+        worker = resources.worker
 
         video_resolution = resolve_video_inputs(
             processor,
@@ -2237,13 +2270,10 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         if compacted_context is not None:
             gen_args.max_tokens = compacted_context.max_output_tokens
 
-        gen_args.bypass_vision_cache = (
-            http_request is not None
-            and http_request.headers.get("x-vision-cache", "").lower() == "bypass"
-        )
-        vision_cache = (
-            None if gen_args.bypass_vision_cache else runtime.model_cache.get("vision_cache")
-        )
+        gen_args.bypass_vision_cache = _bypass_cache(http_request, "x-vision-cache")
+        gen_args.bypass_apc_cache = bypass_apc_cache
+        vision_cache = None if gen_args.bypass_vision_cache else resources.vision_cache
+        apc_manager = resources.apc_manager
 
         template_kwargs = gen_args.to_template_kwargs()
         if tool_choice is not None:
@@ -2271,16 +2301,17 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 **template_kwargs,
             )
 
+        starts_in_thinking = prompt_has_open_thinking(
+            formatted_prompt,
+            gen_args.enable_thinking,
+            gen_args.thinking_start_token,
+            gen_args.thinking_end_token,
+        )
         parse_tools = partial(
             parse_assistant_tool_calls,
             tool_module=tool_module,
             tools=tools,
-            starts_in_thinking=prompt_has_open_thinking(
-                formatted_prompt,
-                gen_args.enable_thinking,
-                gen_args.thinking_start_token,
-                gen_args.thinking_end_token,
-            ),
+            starts_in_thinking=starts_in_thinking,
             thinking_start_token=gen_args.thinking_start_token,
             thinking_end_token=gen_args.thinking_end_token,
         )
@@ -2297,6 +2328,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             request.stream,
         )
 
+        prepared = isinstance(worker, ResponseGenerator) and worker._adopt_chat_preprocessing(
+            prepared_chat_inputs, formatted_prompt, images or None, audio or None,
+            videos or None, gen_args,
+        )
+        prepared_chat_inputs.clear()
+
         if request.stream:
             # Streaming response using ResponseGenerator for continuous batching
             gen_args._reuse_preflight_inputs = True
@@ -2305,15 +2342,33 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 model=request.model,
                 stream=True,
             )
-            await _preflight_stream_context_budget(
-                endpoint="/chat/completions",
-                model=request.model,
-                prompt=formatted_prompt,
-                images=images if images else None,
-                audio=audio if audio else None,
-                videos=videos if videos else None,
-                args=gen_args,
-            )
+            if prepared and continuation.ACTIVE.get() is None:
+                try:
+                    worker.validate_context_budget(
+                        formatted_prompt, images=images or None, audio=audio or None,
+                        args=gen_args, videos=videos or None,
+                    )
+                except PromptTooLongError as error:
+                    runtime.metrics.record_failure(
+                        endpoint="/chat/completions", model=request.model,
+                        stream=True, error=str(error),
+                    )
+                    raise HTTPException(status_code=400, detail=str(error)) from error
+            elif (
+                not isinstance(worker, ResponseGenerator)
+                or continuation.ACTIVE.get() is not None
+                or get_configured_context_limit() is not None
+            ):
+                await _preflight_stream_context_budget(
+                    endpoint="/chat/completions",
+                    model=request.model,
+                    prompt=formatted_prompt,
+                    images=images or None,
+                    audio=audio or None,
+                    videos=videos or None,
+                    args=gen_args,
+                    worker=worker,
+                )
 
             async def stream_generator():
                 token_iterator = None
@@ -2334,23 +2389,17 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     # Response templates consume structured tool regions. Split
                     # reasoning separately so the tool parser still sees their markup.
                     tool_thinking_state = ThinkingStreamState(
-                        prompt_has_open_thinking(
-                            formatted_prompt,
-                            gen_args.enable_thinking,
-                            gen_args.thinking_start_token,
-                            gen_args.thinking_end_token,
-                        ),
+                        starts_in_thinking,
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
                     )
 
                     # Use ResponseGenerator if available, otherwise fall back to stream_generate
-                    if runtime.response_generator is not None:
+                    if worker is not None:
                         # generate() does blocking Queue.get — run off event loop
                         generate_kwargs = {"args": gen_args}
                         if videos:
                             generate_kwargs["videos"] = videos
-                        worker = runtime.response_generator
                         ctx, token_iter = await run_with_request_handle(
                             http_request, worker,
                             lambda: continuation.start_generation(
@@ -2366,12 +2415,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         request_id = f"chatcmpl-{uuid.uuid4()}"
                         thinking_state = make_response_stream_state(
                             processor,
-                            prompt_has_open_thinking(
-                                formatted_prompt,
-                                gen_args.enable_thinking,
-                                gen_args.thinking_start_token,
-                                gen_args.thinking_end_token,
-                            ),
+                            starts_in_thinking,
                             gen_args.thinking_start_token,
                             gen_args.thinking_end_token,
                             prompt=formatted_prompt,
@@ -2425,7 +2469,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 chunk_logprobs = ChatLogprobs(
                                     content=[
                                         _make_logprob_content(
-                                            runtime.response_generator.tokenizer,
+                                            getattr(processor, "tokenizer", processor),
                                             token.token,
                                             token.logprobs,
                                             top_logprobs=token.top_logprobs,
@@ -2559,7 +2603,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             audio=audio,
                             video=videos,
                             vision_cache=vision_cache,
-                            apc_manager=runtime.apc_manager,
+                            apc_manager=apc_manager,
                             args=gen_args,
                             **kwargs,
                         )
@@ -2568,12 +2612,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         output_text = ""
                         thinking_state = make_response_stream_state(
                             processor,
-                            prompt_has_open_thinking(
-                                formatted_prompt,
-                                gen_args.enable_thinking,
-                                gen_args.thinking_start_token,
-                                gen_args.thinking_end_token,
-                            ),
+                            starts_in_thinking,
                             gen_args.thinking_start_token,
                             gen_args.thinking_end_token,
                             prompt=formatted_prompt,
@@ -2626,7 +2665,6 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 )
 
                                 yield f"data: {chunk_data.model_dump_json()}\n\n"
-                                await asyncio.sleep(0.01)
 
                         parse_text, tail_reasoning, tail = _finish_tool_stream(
                             output_text,
@@ -2720,12 +2758,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         stream=True,
                         backend=(
                             "continuous_batching"
-                            if runtime.response_generator is not None
+                            if worker is not None
                             else "generate"
                         ),
                         prompt_tokens=(
                             ctx.prompt_tokens
-                            if runtime.response_generator is not None
+                            if worker is not None
                             else stream_prompt_tokens
                         ),
                         completion_tokens=completion_tokens,
@@ -2827,10 +2865,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     Tuple[int, float, Optional[List[Tuple[int, float]]]]
                 ] = []
 
-                if runtime.response_generator is not None:
-
-                    worker = runtime.response_generator
-
+                if worker is not None:
                     def _blocking_generate():
                         metrics = GenerationMetrics()
                         logprobs: List[
@@ -2889,7 +2924,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         video=videos,
                         verbose=logger.isEnabledFor(logging.DEBUG),
                         vision_cache=vision_cache,
-                        apc_manager=runtime.apc_manager,
+                        apc_manager=apc_manager,
                         **gen_args.to_generate_kwargs(),
                         **kwargs,
                     )
@@ -2912,12 +2947,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         full_text,
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
-                        prompt_has_open_thinking(
-                            formatted_prompt,
-                            gen_args.enable_thinking,
-                            gen_args.thinking_start_token,
-                            gen_args.thinking_end_token,
-                        ),
+                        starts_in_thinking,
                         prompt=formatted_prompt,
                     )
 
@@ -3027,7 +3057,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     stream=False,
                     backend=(
                         "continuous_batching"
-                        if runtime.response_generator is not None
+                        if worker is not None
                         else "generate"
                     ),
                     prompt_tokens=prompt_tokens,
@@ -3061,6 +3091,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 mx.clear_cache()
                 gc.collect()
                 raise HTTPException(status_code=400, detail=str(e))
+            except GenerationWorkerUnavailable:
+                raise
             except Exception as e:
                 runtime.metrics.record_failure(
                     endpoint="/chat/completions",

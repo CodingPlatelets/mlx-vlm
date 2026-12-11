@@ -6,14 +6,17 @@ Adapted from HuggingFace Transformers:
 - https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3_vl/video_processing_qwen3_vl.py
 """
 
+import hashlib
 import math
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from platform import release as platform_release
 from typing import List, Optional, Tuple, Union
 
 import mlx.core as mx
 import numpy as np
-from PIL import Image
+from PIL import Image, __version__ as pillow_version
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_processing_utils import ImageProcessingMixin
 from transformers.image_utils import (
@@ -34,6 +37,10 @@ _IMAGE_PROCESSOR_KWARGS = {
     "resized_height",
     "resized_width",
 }
+_IMAGE_PREPROCESS_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qwen-image")
+_IMAGEIO_CACHE_VERSION = (
+    f"qwen3-vl:imageio:patches:v1:{platform_release()}:{pillow_version}\0".encode()
+)
 
 
 def _pop_image_processor_kwargs(kwargs):
@@ -454,7 +461,34 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         flatten = patches.reshape(1, grid_t * grid_h * grid_w, C * tps * ps * ps)
         return flatten[0], [grid_t, grid_h, grid_w]
 
-    def __call__(self, images, *, _use_metal=False, **kwargs):
+    def _encoded_grid(self, image, image_kwargs):
+        """Predict the patch grid from the encoded header without decoding pixels."""
+        with Image.open(image) as header:
+            width, height = header.size
+            if header.format == "JPEG" and header.getexif().get(274, 1) in (5, 6, 7, 8):
+                height, width = width, height
+        height, width = self._resolved_size(
+            height, width, self.patch_size * self.merge_size, **image_kwargs
+        )
+        return 1, height // self.patch_size, width // self.patch_size
+
+    def _encoded_sources_and_grid(self, images, image_kwargs):
+        sources = []
+        for image in _flatten_images(images):
+            encoded = macos_image_accel.encoded_image_bytes(image)
+            sources.append(BytesIO(encoded) if encoded is not None else image)
+        if not sources or not all(isinstance(source, BytesIO) for source in sources):
+            return sources, None
+        resize_kwargs = self._resize_kwargs(image_kwargs)
+        try:
+            grid = np.array([
+                self._encoded_grid(source, resize_kwargs) for source in sources
+            ])
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            return sources, None
+        return sources, grid
+
+    def __call__(self, images, *, _use_metal=False, _return_image_digest=False, **kwargs):
         images = _flatten_images(images)
         all_patches = []
         all_thw = []
@@ -478,6 +512,14 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
                     height, width, self.patch_size * self.merge_size, **image_kwargs
                 )
 
+        digest = (
+            hashlib.sha256(_IMAGEIO_CACHE_VERSION)
+            if _return_image_digest and use_metal and images
+            else None
+        )
+        if digest is not None:
+            digest.update(repr(config).encode("utf-8"))
+            digest.update(b"\0")
         for img in images:
             if use_metal and isinstance(img, (str, Path, BytesIO)):
                 from ...utils import load_image
@@ -492,8 +534,13 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
                     patches, thw = result
                     all_patches.append(patches)
                     all_thw.append(thw)
+                    if digest is not None:
+                        digest.update(hashlib.sha256(encoded).digest())
+                        digest.update(repr((tuple(thw), str(patches.dtype))).encode("ascii"))
+                        digest.update(b"\0")
                     continue
                 img = load_image(BytesIO(encoded) if encoded is not None else img)
+            digest = None  # Mixed or decoded inputs use exact pixel hashing.
             if isinstance(img, np.ndarray) and img.ndim == 3:
                 # numpy images may arrive channels-last (HF convention); only treat
                 # them as CHW when the layout inference says so.
@@ -512,10 +559,13 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
             )
         else:
             pixel_values = np.concatenate(all_patches, axis=0)
-        return {
+        outputs = {
             "pixel_values": pixel_values,
             "image_grid_thw": np.array(all_thw, dtype=np.int64),
         }
+        if digest is not None:
+            outputs["_apc_image_digest"] = digest.hexdigest()
+        return outputs
 
     def preprocess(self, images, **kwargs):
         return self(images, **kwargs)
@@ -909,6 +959,37 @@ class Qwen3VLProcessor(ProcessorMixin):
             else tokenizer.convert_tokens_to_ids(self.vision_end_token)
         )
 
+    def _expand_image_tokens(self, text, images, image_grid_thw):
+        text = text.copy()
+        merge_length = self.image_processor.merge_size**2
+        marker_counts, image_counts = _image_counts_per_text(
+            text, images, len(image_grid_thw), self.image_token
+        )
+        index = 0
+        for i, (marker_count, image_count) in enumerate(zip(marker_counts, image_counts)):
+            if marker_count < image_count:
+                raise ValueError(
+                    f"Text entry {i} contains {marker_count} image placeholders, "
+                    f"but {image_count} images were supplied for it."
+                )
+            if not isinstance(text[i], str):
+                continue
+            text[i] = _drop_surplus_image_tokens(
+                text[i],
+                image_token=self.image_token,
+                vision_start_token=self.vision_start_token,
+                vision_end_token=self.vision_end_token,
+                count=marker_count - image_count,
+            )
+            for _ in range(image_count):
+                num_image_tokens = image_grid_thw[index].prod() // merge_length
+                text[i] = text[i].replace(
+                    self.image_token, "<|placeholder|>" * num_image_tokens, 1
+                )
+                index += 1
+            text[i] = text[i].replace("<|placeholder|>", self.image_token)
+        return text
+
     def __call__(
         self,
         images: Optional[ImageInput] = None,
@@ -923,17 +1004,36 @@ class Qwen3VLProcessor(ProcessorMixin):
         videos=None,
         fps=None,
         video_metadata=None,
+        _return_image_digest=False,
         **kwargs,
     ) -> BatchFeature:
         image_inputs = {}
         videos_inputs = {}
         image_kwargs = _pop_image_processor_kwargs(kwargs)
 
+        image_future = None
         if images is not None:
+            image_grid_thw = None
+            image_sources = images
             if isinstance(self.image_processor, Qwen3VLImageProcessor):
                 image_kwargs["_use_metal"] = kwargs.get("return_tensors") == "mlx"
-            image_inputs = self.image_processor(images=images, **image_kwargs)
-            image_grid_thw = image_inputs["image_grid_thw"]
+                image_kwargs["_return_image_digest"] = _return_image_digest
+                if (
+                    _return_image_digest
+                    and image_kwargs["_use_metal"]
+                    and videos is None
+                    and self.supports_encoded_images()
+                ):
+                    image_sources, image_grid_thw = self.image_processor._encoded_sources_and_grid(
+                        images, image_kwargs
+                    )
+                    if image_grid_thw is not None:
+                        image_future = _IMAGE_PREPROCESS_POOL.submit(
+                            self.image_processor, images=image_sources, **image_kwargs
+                        )
+            if image_future is None:
+                image_inputs = self.image_processor(images=image_sources, **image_kwargs)
+                image_grid_thw = image_inputs["image_grid_thw"]
         else:
             image_grid_thw = None
 
@@ -947,44 +1047,11 @@ class Qwen3VLProcessor(ProcessorMixin):
         if not isinstance(text, list):
             text = [text]
 
-        text = text.copy()
-        if image_grid_thw is not None:
-            merge_length = self.image_processor.merge_size**2
-            num_images = len(image_grid_thw)
-            marker_counts, image_counts = _image_counts_per_text(
-                text,
-                images,
-                num_images,
-                self.image_token,
-            )
-            index = 0
-            for i, (marker_count, image_count) in enumerate(
-                zip(marker_counts, image_counts)
-            ):
-                if marker_count < image_count:
-                    raise ValueError(
-                        f"Text entry {i} contains {marker_count} image placeholders, "
-                        f"but {image_count} images were supplied for it."
-                    )
-                if not isinstance(text[i], str):
-                    continue
-
-                text[i] = _drop_surplus_image_tokens(
-                    text[i],
-                    image_token=self.image_token,
-                    vision_start_token=self.vision_start_token,
-                    vision_end_token=self.vision_end_token,
-                    count=marker_count - image_count,
-                )
-                for _ in range(image_count):
-                    num_image_tokens = image_grid_thw[index].prod() // merge_length
-                    text[i] = text[i].replace(
-                        self.image_token,
-                        "<|placeholder|>" * num_image_tokens,
-                        1,
-                    )
-                    index += 1
-                text[i] = text[i].replace("<|placeholder|>", self.image_token)
+        original_text = text
+        if image_grid_thw is not None and image_future is None:
+            text = self._expand_image_tokens(text, images, image_grid_thw)
+        else:
+            text = text.copy()
 
         # Qwen3-VL prompts carry one "<t.t seconds>" marker followed by its own
         # vision_start/vision_end block per temporal patch group, exactly as the
@@ -1037,7 +1104,21 @@ class Qwen3VLProcessor(ProcessorMixin):
 
         return_tensors = kwargs.pop("return_tensors", None)
         return_mm_token_type_ids = kwargs.pop("return_mm_token_type_ids", None)
-        text_inputs = self.tokenizer(text, **kwargs)
+        try:
+            if image_future is not None:
+                text = self._expand_image_tokens(text, images, image_grid_thw)
+            text_inputs = self.tokenizer(text, **kwargs)
+        except BaseException:
+            if image_future is not None:
+                image_future.cancel()
+            raise
+        if image_future is not None:
+            image_inputs = image_future.result()
+            actual_grid = image_inputs["image_grid_thw"]
+            if not np.array_equal(image_grid_thw, actual_grid):
+                # ImageIO and Pillow can differ on orientation or unsupported formats.
+                text = self._expand_image_tokens(original_text, images, actual_grid)
+                text_inputs = self.tokenizer(text, **kwargs)
 
         if return_mm_token_type_ids:
             array_ids = np.array(text_inputs["input_ids"])

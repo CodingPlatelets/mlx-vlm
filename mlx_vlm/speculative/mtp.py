@@ -1,7 +1,7 @@
 import json
 import os
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import time_ns
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
@@ -52,17 +52,25 @@ class _MTPVerifyResult:
 
     def commit(self, model, caches, accepted, block_size, *, after_commit=None):
         shared_kv = getattr(model, "shared_kv_from_cache", None)
-        if callable(shared_kv):
+        rebuild_shared = callable(shared_kv)
+        if rebuild_shared:
             # This model rebuilds its assistant view from committed caches.
             # Do not pin the rejected verification window during rollback.
             self.shared_kv_states = {}
+
+        transactional = isinstance(self.rollback_state, SpeculativeCacheTransaction)
+        if not rebuild_shared and after_commit is None:
+            if transactional:
+                self.rollback_state.after_commit = None
+            commit_speculative_round(model, caches, self.rollback_state, accepted, block_size)
+            return
+
         def finish():
-            if callable(shared_kv):
+            if rebuild_shared:
                 self.committed_shared_kv = shared_kv(caches)
             if after_commit is not None:
                 after_commit()
 
-        transactional = isinstance(self.rollback_state, SpeculativeCacheTransaction)
         if transactional:
             self.rollback_state.after_commit = finish
         commit_speculative_round(model, caches, self.rollback_state, accepted, block_size)
@@ -331,10 +339,14 @@ def _mtp_walk_target_tokens(
     mx.eval(draft_tokens, target_tokens)
     draft_rows = draft_tokens.tolist()
     target_rows = target_tokens.tolist()
-    accepted = [
-        next((i for i, (d, t) in enumerate(zip(draft, target)) if d != t), len(draft))
-        for draft, target in zip(draft_rows, target_rows)
-    ]
+    accepted = []
+    for draft, target in zip(draft_rows, target_rows):
+        for i, (proposed, verified) in enumerate(zip(draft, target)):
+            if proposed != verified:
+                accepted.append(i)
+                break
+        else:
+            accepted.append(len(draft))
     if uniform:
         accepted = [min(accepted)] * len(accepted)
     # Before the first mismatch the target row already contains the draft prefix.
@@ -608,13 +620,26 @@ def _slice_shared_kv_after_reject(shared_kv_states: dict, rejected: int) -> dict
     return next_shared_kv
 
 
+@dataclass
+class _MTPDepthHistory:
+    warmup_rounds: int = 0
+    largest_block: int = 0
+
+    def record(self, block_size: int, configured_block_size: int) -> None:
+        if block_size >= configured_block_size:
+            self.warmup_rounds += 1
+        self.largest_block = max(self.largest_block, block_size)
+
+
 def _effective_mtp_block_size(
     requested_block_total: int,
     configured_block_total: int,
     accept_lens: List[int],
     remaining_budget: int,
+    depth_history: _MTPDepthHistory,
     *,
     warmup_rounds: int = 8,
+    probe_requested_size: bool = False,
 ) -> int:
     """Choose the MTP block size for the next round.
 
@@ -628,8 +653,14 @@ def _effective_mtp_block_size(
     if block_total <= configured_block_total or configured_block_total <= 1:
         return block_total
 
-    if len(accept_lens) < warmup_rounds:
+    if depth_history.warmup_rounds < warmup_rounds:
         return configured_block_total
+    if not accept_lens or (
+        probe_requested_size and depth_history.largest_block < block_total
+    ):
+        # A peer may cap the executed batch width below this row's request.
+        # Keep requesting the wider probe until it actually runs.
+        return block_total
 
     recent = accept_lens[-32:]
     configured_draft_count = configured_block_total - 1
@@ -648,6 +679,7 @@ def _mtp_next_block_size(
     requested_block_total: int,
     configured_block_total: int,
     remaining_budget: int,
+    depth_history: _MTPDepthHistory,
 ) -> int:
     if getattr(draft_model, "prefer_requested_block_size", False):
         return min(requested_block_total, remaining_budget)
@@ -656,7 +688,9 @@ def _mtp_next_block_size(
         configured_block_total,
         draft_model.accept_lens,
         remaining_budget,
+        depth_history,
         warmup_rounds=getattr(draft_model, "adaptive_mtp_warmup_rounds", 8),
+        probe_requested_size=getattr(draft_model, "adaptive_mtp_probe_requested_size", False),
     )
 
 
@@ -694,6 +728,7 @@ class _MTPRow:
     hidden: mx.array
     bonus: int
     position: int
+    depth_history: _MTPDepthHistory = field(default_factory=_MTPDepthHistory)
 
     @property
     def state(self):
@@ -809,6 +844,11 @@ class MTPBatch:
 
     @staticmethod
     def _bind_shared(row, shared, index, padding, rejected=0):
+        if not getattr(row.draft, "uses_target_shared_kv", True):
+            # A private-cache drafter still needs the position when the request
+            # has no draft prefix. It consumes neither target KV nor padding.
+            row.draft.set_shared_kv({}, kv_offset=row.position)
+            return
         shared = _slice_shared_kv_after_reject(
             {
                 key: (k[index : index + 1], v[index : index + 1])
@@ -886,13 +926,29 @@ class MTPBatch:
     def step(self, budgets, positions, thinking_budget_criteria=None):
         stop = getattr(self, "stop_check", None)
         stop_check = None if stop is None else lambda _, token: stop(token)
-        if not budgets or min(budgets) <= 0:
+        min_budget = min(budgets, default=0)
+        if min_budget <= 0:
             raise ValueError("Only live requests with remaining tokens can decode")
-        profile_step = self._profile_rows is not None and len(positions) == 1 and positions[0] < 20
+        rows = self.rows
+        n_rows = len(rows)
+        row_indices = range(n_rows)
+        model, sampler, dtype = self.model, self.sampler, self.dtype
+        greedy_draft = self.greedy or _sampler_supports_positioned_target(sampler)
+        # Drafter caches are request-owned. Only the target layout and RNG
+        # order can require lockstep acceptance.
+        uniform = (
+            n_rows > 1
+            and (_requires_uniform_batch_acceptance(model) or not greedy_draft)
+        )
+        profile_step = (
+            self._profile_rows is not None
+            and len(positions) == 1
+            and positions[0] < 20
+        )
         started_at = time_ns() if profile_step else 0
         ceiling = self.block_size
         if (
-            len(self.rows) > 1
+            n_rows > 1
             and not self.greedy
             and self.requested_block_size is None
             and getattr(self.draft.config, "runtime_block_size", None) is None
@@ -903,28 +959,41 @@ class MTPBatch:
             )
         block_size = min(
             _mtp_next_block_size(
-                row.draft, ceiling, self.configured_block_size, min(budgets) + 1
+                row.draft,
+                ceiling,
+                self.configured_block_size,
+                min_budget + 1,
+                row.depth_history,
             )
-            for row in self.rows
+            for row in rows
         )
         if self.rope_deltas is not None:
-            self.model._rope_deltas = self.rope_deltas
-            self.model._position_ids = None
-        padding = _batch_cache_left_padding(self.cache)
+            model._rope_deltas = self.rope_deltas
+            model._position_ids = None
+        needs_shared_kv = any(
+            getattr(row.draft, "uses_target_shared_kv", True) for row in rows
+        )
+        padding = _batch_cache_left_padding(self.cache) if needs_shared_kv else None
         verify = None
-        rollback = [_draft_round_rollback(row.draft) for row in self.rows]
-        row_states = [(row.hidden, row.bonus, row.position, vars(row.rng).copy()) for row in self.rows]
-        rng_state = _copy_rng_state() if any(row.rng.enabled for row in self.rows) else None
+        rollback = [_draft_round_rollback(row.draft) for row in rows]
+        row_states = [
+            (
+                row.hidden,
+                row.bonus,
+                row.position,
+                vars(row.rng).copy() if row.rng.enabled else None,
+            )
+            for row in rows
+        ]
+        rng_state = _copy_rng_state() if any(row.rng.enabled for row in rows) else None
+        draft_kwargs = [_mtp_draft_kwargs(row.draft, greedy_draft) for row in rows]
         live_criteria = thinking_budget_criteria
         if live_criteria:
             thinking_budget_criteria = [copy(c) for c in live_criteria]
         try:
             proposal_rows = []
-            for row in self.rows:
-                args = (
-                    row.bonus, row.hidden, None, block_size, self.sampler, self.dtype
-                )
-                kwargs = _mtp_draft_kwargs(row.draft, self.greedy, self.sampler)
+            for row, kwargs in zip(rows, draft_kwargs):
+                args = (row.bonus, row.hidden, None, block_size, sampler, dtype)
                 if row.rng.enabled:
                     proposal = row.rng.draft_tokens(
                         row.draft.draft_block, *args, **kwargs
@@ -932,7 +1001,8 @@ class MTPBatch:
                 else:
                     proposal = row.draft.draft_block(*args, **kwargs)
                 proposal_rows.append(proposal)
-            if not self.rows[0].rng.enabled:
+            target_rng = rows[0].rng
+            if not target_rng.enabled:
                 # Submit all request-owned draft rows together so the GPU can
                 # run them as the host builds the target's verification graph.
                 mx.async_eval(*proposal_rows)
@@ -941,36 +1011,26 @@ class MTPBatch:
                 if len(proposal_rows) == 1
                 else mx.concatenate(proposal_rows)
             )
-            for row in self.rows:
+            for row in rows:
                 _release_shared_kv(row.draft)
             inputs = mx.concatenate(
                 [
-                    mx.array([row.bonus for row in self.rows], self.dtype)[:, None],
+                    mx.array([[row.bonus] for row in rows], dtype=dtype),
                     proposals,
                 ],
                 axis=1,
             )
             verify_started_at = time_ns() if profile_step else 0
             verify = _mtp_verify_target(
-                self.model,
+                model,
                 inputs,
                 self.cache,
-                self.sampler,
+                sampler,
                 sample_target_tokens=self.greedy,
             )
-            target_rng = self.rows[0].rng
             if target_rng.enabled or verify.target_tokens is None or profile_step:
                 target_rng.target_eval(verify.hidden, verify.target_tokens)
             submitted_at = time_ns() if profile_step else 0
-            # Each row owns a singleton drafter. Only the target's cache
-            # layout and RNG ordering can require lockstep acceptance here.
-            uniform = _mtp_use_uniform_deferred_walk(
-                self.model,
-                n_active=len(self.rows),
-                greedy_sampling=self.greedy,
-                sampler=self.sampler,
-                target_model=self.model,
-            )
             if verify.target_tokens is not None:
                 accepted, tokens = _mtp_walk_target_tokens(
                     proposals, verify.target_tokens, budgets, uniform=uniform
@@ -982,12 +1042,12 @@ class MTPBatch:
                     else _speculative_walk_batch_deferred_greedy
                 )
                 accepted, tokens = walk(
-                    self.model,
+                    model,
                     verify.hidden,
                     proposals,
-                    self.sampler,
+                    sampler,
                     budgets,
-                    row_ids=[0] * len(self.rows),
+                    row_ids=[0] * n_rows,
                     base_positions=positions,
                 )
             accepted = [
@@ -1000,65 +1060,88 @@ class MTPBatch:
                 accepted = [retained] * len(accepted)
                 tokens = [values[: retained + 1] for values in tokens]
             accepted, tokens = _stop_speculative_rows(
-                accepted, tokens, stop_check, range(len(self.rows)), uniform
+                accepted, tokens, stop_check, row_indices, uniform
             )
-            accepted, tokens = _apply_thinking_budget(
-                accepted,
-                tokens,
-                thinking_budget_criteria,
-                list(range(len(self.rows))),
-                uniform=uniform,
-            )
-            accepted, tokens = _stop_speculative_rows(
-                accepted, tokens, stop_check, range(len(self.rows)), uniform
-            )
+            if thinking_budget_criteria:
+                accepted, tokens = _apply_thinking_budget(
+                    accepted,
+                    tokens,
+                    thinking_budget_criteria,
+                    row_indices,
+                    uniform=uniform,
+                )
+            if stop_check is not None:
+                accepted, tokens = _stop_speculative_rows(
+                    accepted, tokens, stop_check, row_indices, uniform
+                )
             draft_state = []
-            for i, (row, count, values) in enumerate(zip(self.rows, accepted, tokens)):
-                row.rng.target_sampled(sync_draft=not self.positioned)
+            for i, (row, count, values, kwargs) in enumerate(
+                zip(rows, accepted, tokens, draft_kwargs)
+            ):
+                if row.rng.enabled:
+                    row.rng.target_sampled(sync_draft=not self.positioned)
                 commit = getattr(row.draft, "accept_verified_tokens", None)
                 if not callable(commit):
                     continue
-                commit_args = (
-                    verify.hidden[i : i + 1],
-                    proposals[i : i + 1],
-                    count,
-                    values if len(values) < budgets[i] and (stop is None or not stop(values[-1])) else [],
-                    self.sampler,
-                    self.dtype,
+                row_hidden = verify.hidden if n_rows == 1 else verify.hidden[i : i + 1]
+                row_proposals = proposals if n_rows == 1 else proposals[i : i + 1]
+                continuing = len(values) < budgets[i] and (
+                    stop is None or not stop(values[-1])
                 )
-                commit_kwargs = _mtp_draft_kwargs(row.draft, self.greedy, self.sampler)
+                commit_args = (
+                    row_hidden,
+                    row_proposals,
+                    count,
+                    values if continuing else [],
+                    sampler,
+                    dtype,
+                )
                 if row.rng.enabled:
-                    row.rng.draft_call(commit, *commit_args, **commit_kwargs)
+                    row.rng.draft_call(commit, *commit_args, **kwargs)
                 else:
-                    result = commit(*commit_args, **commit_kwargs)
+                    result = commit(*commit_args, **kwargs)
                     _append_arrays(result, draft_state)
                     draft_state.extend(_draft_sampler_state_arrays(row.draft))
             if draft_state:
                 mx.async_eval(*draft_state)
+
             def advance_rows():
-                for i, (row, count, values) in enumerate(zip(self.rows, accepted, tokens)):
+                rebuilt = verify.committed_shared_kv
+                shared = verify.shared_kv_states if rebuilt is None else rebuilt
+                shared_padding = padding if rebuilt is None else None
+                for i, (row, count, values) in enumerate(zip(rows, accepted, tokens)):
                     row.hidden = _mtp_draft_hidden(
-                        self.model, verify.hidden[i : i + 1, count : count + 1]
+                        model, verify.hidden[i : i + 1, count : count + 1]
                     )
                     row.bonus = values[-1]
                     row.position += count + 1
-                    rebuilt = verify.committed_shared_kv
                     self._bind_shared(
-                        row, verify.shared_kv_states if rebuilt is None else rebuilt, i,
-                        padding if rebuilt is None else None,
+                        row,
+                        shared,
+                        i,
+                        shared_padding,
                         block_size - count - 1 if rebuilt is None else 0,
                     )
 
-            verify.commit(self.model, self.cache, accepted, block_size, after_commit=advance_rows)
+            if needs_shared_kv:
+                verify.commit(
+                    model, self.cache, accepted, block_size, after_commit=advance_rows
+                )
+            else:
+                # Private-cache rows can prepare their next state while both
+                # caches can still roll back. They need no post-commit KV view.
+                advance_rows()
+                verify.commit(model, self.cache, accepted, block_size)
         except BaseException:
             try:
                 if verify is not None:
                     verify.abort()
             finally:
-                for row, restore, state in zip(self.rows, rollback, row_states):
+                for row, restore, state in zip(rows, rollback, row_states):
                     restore()
                     row.hidden, row.bonus, row.position, rng = state
-                    vars(row.rng).update(rng)
+                    if rng is not None:
+                        vars(row.rng).update(rng)
                 if rng_state is not None:
                     _restore_rng_state(rng_state)
             raise
@@ -1068,7 +1151,8 @@ class MTPBatch:
                     for token in tokens_row:
                         live.pop_forced_token_id()
                         live(token)
-        for row, count in zip(self.rows, accepted):
+        for row, count in zip(rows, accepted):
+            row.depth_history.record(block_size, self.configured_block_size)
             _record_speculative_round(row.draft, count, block_size - 1)
         _record_speculative_round(
             self.draft, sum(accepted) / len(accepted), block_size - 1
@@ -1125,11 +1209,15 @@ def _mtp_rounds(
     block_total = _dflash_block_total(draft_model, draft_block_size)
     configured_block_total = int(getattr(draft_model.config, "block_size", block_total))
     draft_model.reset(model)
+    positioned = _sampler_supports_positioned_target(sampler)
     sampler_rng = _SpeculativeSamplerRNG(
         draft_model,
-        enabled=not greedy_sampling
-        and not _sampler_supports_positioned_target(sampler),
+        enabled=not greedy_sampling and not positioned,
     )
+    draft_kwargs = _mtp_draft_kwargs(draft_model, greedy_sampling or positioned)
+    draft_block = draft_model.draft_block
+    accept_verified = getattr(draft_model, "accept_verified_tokens", None)
+    stop_row = None if stop_check is None else lambda _, token: stop_check(token)
 
     # Hidden from prefill is full prompt-length; reduce to a single slot.
     # The semantically-correct choice is the *last* prompt token's hidden:
@@ -1165,7 +1253,7 @@ def _mtp_rounds(
                 first_bonus,
                 sampler,
                 token_dtype,
-                **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                **draft_kwargs,
             )
 
     if hidden.shape[1] > 1:
@@ -1176,6 +1264,7 @@ def _mtp_rounds(
         thinking_budget_criteria(first_bonus)
     b = first_bonus
     emitted = 1  # caller already yielded the first bonus
+    depth_history = _MTPDepthHistory()
 
     while emitted < max_tokens:
         bs = _mtp_next_block_size(
@@ -1183,24 +1272,26 @@ def _mtp_rounds(
             block_total,
             configured_block_total,
             max_tokens - emitted + 1,
+            depth_history,
         )
         if bs <= 1:
             break
 
+        draft_kwargs = _mtp_draft_kwargs(draft_model, greedy_sampling, sampler)
         verify = None
         restore_draft = _draft_round_rollback(draft_model)
         rng_state = _copy_rng_state() if sampler_rng.enabled else None
         try:
             with mx.stream(generation_stream):
                 draft_tokens = sampler_rng.draft_tokens(
-                    draft_model.draft_block,
+                    draft_block,
                     b,
                     hidden,
                     None,
                     bs,
                     sampler,
                     token_dtype,
-                    **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                    **draft_kwargs,
                 )
             _release_shared_kv(draft_model)
 
@@ -1227,7 +1318,6 @@ def _mtp_rounds(
             sampler_rng.target_sampled(
                 sync_draft=not _sampler_supports_positioned_target(sampler)
             )
-            stop_row = None if stop_check is None else lambda _, token: stop_check(token)
             [accepted], [new_tokens] = _stop_speculative_rows(
                 [accepted], [new_tokens], stop_row, [0], False
             )
@@ -1238,9 +1328,8 @@ def _mtp_rounds(
                 [accepted], [new_tokens], stop_row, [0], False
             )
 
-            accept_verified = getattr(draft_model, "accept_verified_tokens", None)
-            if callable(accept_verified):
-                with mx.stream(generation_stream):
+            with mx.stream(generation_stream):
+                if callable(accept_verified):
                     sampler_rng.draft_call(
                         accept_verified,
                         verify.hidden,
@@ -1249,10 +1338,8 @@ def _mtp_rounds(
                         new_tokens,
                         sampler,
                         token_dtype,
-                        **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                        **draft_kwargs,
                     )
-
-            with mx.stream(generation_stream):
                 verify.commit(lm, prompt_cache, accepted, bs)
         except BaseException:
             try:
@@ -1264,6 +1351,7 @@ def _mtp_rounds(
                     _restore_rng_state(rng_state)
             raise
 
+        depth_history.record(bs, configured_block_total)
         _record_speculative_round(draft_model, accepted, bs - 1)
         for tok in new_tokens:
             if thinking_budget_criteria is not None:
@@ -1532,6 +1620,7 @@ def _mtp_rounds_batch(
     emitted = [1] * B
     finished = [False] * B
     active_idx = list(range(B))
+    depth_history = _MTPDepthHistory()
 
     while len(active_idx) > 0:
         remaining = [
@@ -1543,6 +1632,7 @@ def _mtp_rounds_batch(
             block_total,
             configured_block_total,
             min(remaining),
+            depth_history,
         )
         if bs <= 1:
             break
@@ -1666,6 +1756,7 @@ def _mtp_rounds_batch(
                     _restore_rng_state(rng_state)
             raise
 
+        depth_history.record(bs, configured_block_total)
         _record_speculative_round(
             draft_model, sum(accepted_list) / len(accepted_list), bs - 1
         )

@@ -1,5 +1,6 @@
 import math
 import os
+from functools import lru_cache
 from typing import Any, Optional, Tuple
 
 import mlx.core as mx
@@ -84,11 +85,38 @@ def move_expert_projection(weights, source, target):
             weights[f"{target}.{suffix}"] = weights.pop(key)
 
 
+@lru_cache(maxsize=1)
+def _inverse_permutation_kernel():
+    return mx.fast.metal_kernel(
+        name="switch_inverse_permutation",
+        input_names=["order"],
+        output_names=["inverse"],
+        source="""
+        const uint i = thread_position_in_grid.x;
+        if (i < uint(order_shape[0])) inverse[order[i]] = i;
+        """,
+    )
+
+
+def _inverse_permutation(order):
+    """Map each unsorted slot to its sorted position in linear time."""
+    if order.size and mx.default_device() == mx.gpu and mx.metal.is_available():
+        return _inverse_permutation_kernel()(
+            inputs=[order],
+            grid=(order.size, 1, 1),
+            threadgroup=(min(order.size, 256), 1, 1),
+            output_shapes=[order.shape],
+            output_dtypes=[order.dtype],
+        )[0]
+    positions = mx.arange(order.size, dtype=order.dtype)
+    return mx.zeros_like(order).at[order].add(positions)
+
+
 def _gather_sort(x, indices):
     *_, M = indices.shape
     indices = indices.flatten()
     order = mx.argsort(indices)
-    inv_order = mx.argsort(order)
+    inv_order = _inverse_permutation(order)
     return x.flatten(0, -3)[order // M], indices[order], inv_order
 
 
@@ -280,7 +308,7 @@ class SwitchGLU(nn.Module):
         ):
             batch, length, hidden = x.shape
             order = mx.argsort(indices.reshape(-1))
-            inverse = mx.argsort(order)
+            inverse = _inverse_permutation(order)
             selected = indices.reshape(-1)[order]
             values = x.reshape(-1, hidden)[order // indices.shape[-1]]
             up = paired_masked_mxfp8_qmv(values, self.up_proj, selected)
@@ -310,7 +338,7 @@ class SwitchGLU(nn.Module):
                 # Speculative positions often select the same experts. Pair
                 # sorted routes to reuse packed weights without changing dots.
                 order = mx.argsort(indices.reshape(-1))
-                inverse = mx.argsort(order)
+                inverse = _inverse_permutation(order)
                 selected = indices.reshape(-1)[order]
                 values = x.reshape(-1, hidden)[order // routes]
                 up = paired_masked_qmv(values, self.up_proj, selected)

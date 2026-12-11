@@ -134,7 +134,7 @@ class AutoregressiveMTPDraftModel(nn.Module):
             **kwargs,
         )
         steps = int(tokens.shape[1])
-        self._next_position += steps
+        self._next_position = self._next_position + steps
         return logits_hidden, pre_hc_hidden
 
     def _set_seed_from_hidden(self, hidden: mx.array, sampler, greedy: bool) -> None:
@@ -177,7 +177,7 @@ class AutoregressiveMTPDraftModel(nn.Module):
         if trim > 0:
             for cache in self._cache:
                 cache.trim(trim)
-            self._next_position -= trim
+            self._next_position = self._next_position - trim
         return keep_appended
 
     def accept_verified_tokens(
@@ -190,31 +190,12 @@ class AutoregressiveMTPDraftModel(nn.Module):
         token_dtype: mx.Dtype = mx.int32,
         greedy: bool = False,
     ) -> None:
-        keep_appended = self._prepare_verified_cache(
-            verify_hidden, draft_tokens, int(accepted), token_dtype
+        bonus = (
+            mx.array([[int(new_tokens[-1])]], dtype=token_dtype) if new_tokens else None
         )
-
-        token_chunks = []
-        hidden_chunks = []
-        for draft_idx in range(keep_appended, int(accepted)):
-            token_chunks.append(draft_tokens[:, draft_idx : draft_idx + 1])
-            hidden_chunks.append(verify_hidden[:, draft_idx : draft_idx + 1, ...])
-
-        if new_tokens:
-            token_chunks.append(mx.array([[int(new_tokens[-1])]], dtype=token_dtype))
-            hidden_chunks.append(
-                verify_hidden[:, int(accepted) : int(accepted) + 1, ...]
-            )
-
-        if token_chunks:
-            tokens = mx.concatenate(token_chunks, axis=1).astype(token_dtype)
-            hiddens = mx.concatenate(hidden_chunks, axis=1)
-            logits_hidden, pre_hc_hidden = self._forward_tokens(
-                tokens, hiddens, token_dtype
-            )
-            self._set_seed_from_hidden(logits_hidden[:, -1:, :], sampler, greedy)
-            self._seed_hidden = pre_hc_hidden[:, -1:, ...]
-        self._round_appended = 0
+        self._append_verified_tokens(
+            verify_hidden, draft_tokens, int(accepted), bonus, sampler, token_dtype, greedy
+        )
 
     def accept_verified_tokens_batch(
         self,
@@ -227,7 +208,9 @@ class AutoregressiveMTPDraftModel(nn.Module):
         greedy: bool = False,
     ) -> None:
         """Extend a drafter cache after uniform batched verification."""
-        if len(accepted) <= 1:
+        if not accepted:
+            return
+        if len(accepted) == 1:
             self.accept_verified_tokens(
                 verify_hidden,
                 draft_tokens,
@@ -242,35 +225,44 @@ class AutoregressiveMTPDraftModel(nn.Module):
         accepted_set = {int(a) for a in accepted}
         if len(accepted_set) != 1:
             raise ValueError("This MTP drafter requires uniform batch acceptance.")
-        accepted_i = accepted_set.pop()
-
-        keep_appended = self._prepare_verified_cache(
-            verify_hidden, draft_tokens, accepted_i, token_dtype
-        )
-
-        token_chunks = []
-        hidden_chunks = []
-        for draft_idx in range(keep_appended, accepted_i):
-            token_chunks.append(draft_tokens[:, draft_idx : draft_idx + 1])
-            hidden_chunks.append(verify_hidden[:, draft_idx : draft_idx + 1, ...])
-
-        if all(new_tokens):
-            bonus = mx.array(
+        bonus = (
+            mx.array(
                 [[int(row_tokens[-1])] for row_tokens in new_tokens],
                 dtype=token_dtype,
             )
-            token_chunks.append(bonus)
-            hidden_chunks.append(verify_hidden[:, accepted_i : accepted_i + 1, ...])
+            if all(new_tokens)
+            else None
+        )
+        self._append_verified_tokens(
+            verify_hidden, draft_tokens, accepted_set.pop(), bonus, sampler, token_dtype, greedy
+        )
 
-        if token_chunks:
-            tokens = mx.concatenate(token_chunks, axis=1).astype(token_dtype)
-            hiddens = mx.concatenate(hidden_chunks, axis=1)
-            logits_hidden, pre_hc_hidden = self._forward_tokens(
-                tokens, hiddens, token_dtype
+    def _append_verified_tokens(
+        self, verify_hidden, draft_tokens, accepted, bonus, sampler, token_dtype, greedy
+    ):
+        start = self._prepare_verified_cache(
+            verify_hidden, draft_tokens, accepted, token_dtype
+        )
+        tokens = draft_tokens[:, start:accepted] if start < accepted else None
+        if bonus is not None:
+            tokens = (
+                mx.concatenate((tokens, bonus), axis=1) if tokens is not None else bonus
             )
-            self._set_seed_from_hidden(logits_hidden[:, -1:, :], sampler, greedy)
-            self._seed_hidden = pre_hc_hidden[:, -1:, ...]
+        if tokens is not None:
+            # Verify rows are already aligned with the accepted proposals and
+            # the new bonus. Replay the missing suffix in one causal forward.
+            hidden = verify_hidden[:, start : accepted + (bonus is not None), ...]
+            self._forward_verified_tokens(
+                tokens, hidden, token_dtype, sampler, greedy, has_bonus=bonus is not None
+            )
         self._round_appended = 0
+
+    def _forward_verified_tokens(
+        self, tokens, hidden, token_dtype, sampler, greedy, *, has_bonus
+    ):
+        logits_hidden, pre_hc_hidden = self._forward_tokens(tokens, hidden, token_dtype)
+        self._set_seed_from_hidden(logits_hidden[:, -1:, :], sampler, greedy)
+        self._seed_hidden = pre_hc_hidden[:, -1:, ...]
 
     def filter_batch(self, keep) -> None:
         if not isinstance(keep, mx.array):

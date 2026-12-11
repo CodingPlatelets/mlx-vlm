@@ -178,7 +178,11 @@ def _tensor_content_hash(t: Any) -> int:
     h = hashlib.sha256()
     h.update(repr(shape).encode("utf-8"))
     h.update(dtype.encode("utf-8"))
-    h.update(raw.tobytes())
+    if raw.size:
+        try:
+            h.update(memoryview(np.ascontiguousarray(raw)).cast("B"))
+        except (TypeError, ValueError):
+            h.update(raw.tobytes())
     return int.from_bytes(h.digest()[:8], "little", signed=True)
 
 
@@ -351,6 +355,7 @@ def _clone_prompt_cache_for_apc(
     prompt_cache: Sequence[Any],
     *,
     min_capacity_tokens: Optional[int] = None,
+    synchronous: bool = False,
 ) -> Optional[List[Any]]:
     eval_targets: List[mx.array] = []
     out: List[Any] = []
@@ -364,7 +369,10 @@ def _clone_prompt_cache_for_apc(
             return None
         out.append(copied)
     if eval_targets:
-        mx.eval(eval_targets)
+        # Submit the copy on its producer stream before the live cache is
+        # used again. A disk writer on a different thread needs ready arrays.
+        evaluate = mx.eval if synchronous else mx.async_eval
+        evaluate(eval_targets)
     return out
 
 
@@ -459,13 +467,22 @@ def _sequence_hash(token_ids: Sequence[int], extra_hash: int, block_size: int) -
 def hash_image_payload(
     pixel_values: mx.array | np.ndarray | list | tuple | None = None,
     image_ref: Any = None,
+    *,
+    processed_digest: Optional[str] = None,
 ) -> int:
     """Stable content hash of an image payload.
 
-    Hashes the processed ``pixel_values`` tensor or folds nested slices
-    element-wise so resize and transform differences invalidate the cache.
-    Falls back to hashing the source identifier (path / URL / repr).
+    A processor-provided digest identifies the encoded images and their exact
+    transforms. Otherwise use processed pixels, then the source identifier.
     """
+    if processed_digest is not None and len(processed_digest) == 64:
+        try:
+            digest = bytes.fromhex(processed_digest)
+        except ValueError:
+            pass
+        else:
+            if len(digest) == 32:
+                return int.from_bytes(digest[:8], "little", signed=True)
     if pixel_values is not None:
         try:
             if isinstance(pixel_values, (list, tuple)):
@@ -618,6 +635,11 @@ class APCBlock(APCNode):
     components: Dict[ComponentId, StateHandle] = field(default_factory=dict)
     prev: Optional["APCBlock"] = None
     next: Optional["APCBlock"] = None
+
+    def discard_payload(self) -> None:
+        self.block_hash = None
+        self.token_ids = ()
+        self.release_components()
 
 
 @dataclass
@@ -3241,9 +3263,7 @@ class APCManager:
         if b.block_hash is not None and self.hash_table.get(b.block_hash) is b:
             del self.hash_table[b.block_hash]
             self.stats.evictions += 1
-        b.block_hash = None
-        b.token_ids = ()
-        b.release_components()
+        b.discard_payload()
         return b
 
     def _make_tensor_room(self, per_block_tensors: int) -> bool:
@@ -3267,9 +3287,14 @@ class APCManager:
         return b
 
     def _release_one(self, b: APCBlock) -> None:
+        if b.ref_cnt == 0:
+            return
         b.ref_cnt -= 1
-        if b.ref_cnt <= 0:
-            b.ref_cnt = 0
+        if b.ref_cnt == 0:
+            # A clear or a replacement may have removed this lease's lookup
+            # entry. Reclaim its payload only after the last reader exits.
+            if b.block_hash is None or self.hash_table.get(b.block_hash) is not b:
+                b.discard_payload()
             self._free_push(b)
 
     def release(self, blocks: Iterable[APCBlock]) -> None:
@@ -3352,6 +3377,20 @@ class APCManager:
         return self._make_room()
 
     # ---------- Public API ----------
+    def has_exact_cache(self, token_ids: Sequence[int], *, extra_hash: int = 0) -> bool:
+        """Check an exact boundary without restoring it or changing its LRU order."""
+        tokens = tuple(int(t) for t in token_ids)
+        with self.lock:
+            if any(
+                entry.extra_hash == extra_hash and entry.token_ids == tokens
+                for entry in self._exact_cache.values()
+            ):
+                return True
+        disk = self.disk
+        return disk is not None and disk.exact_cache_bytes(
+            _sequence_hash(tokens, extra_hash, self.block_size)
+        ) > 0
+
     def checkpoint_prefix_length(
         self, token_ids: Sequence[int], *, extra_hash: int = 0
     ) -> int:
@@ -3613,7 +3652,11 @@ class APCManager:
                 with self.lock:
                     self.stats.exact_stores += 1
             return stored
-        copied = _clone_prompt_cache_for_apc(prompt_cache)
+        copied = (
+            _clone_prompt_cache_for_apc(prompt_cache, synchronous=True)
+            if self.disk is not None
+            else _clone_prompt_cache_for_apc(prompt_cache)
+        )
         if copied is None:
             types = [type(c).__name__ for c in prompt_cache]
             logger.warning(
@@ -3996,17 +4039,17 @@ class APCManager:
             self.stats = APCStats()
 
     def clear(self) -> None:
+        """Invalidate lookups while allowing existing block leases to drain."""
         with self.lock:
-            for b in self.pool:
-                b.block_hash = None
-                b.token_ids = ()
-                b.release_components()
-                b.ref_cnt = 0
-                b.prev = b.next = None
             self.hash_table.clear()
             self._free_head = self._free_tail = None
             for b in self.pool:
-                self._free_push(b)
+                b.prev = b.next = None
+                # Existing readers keep their payload and exclusive slot even
+                # though new lookups cannot acquire the block after clear.
+                if b.ref_cnt == 0:
+                    b.discard_payload()
+                    self._free_push(b)
             self._exact_cache.clear()
             self.stats = APCStats()
 

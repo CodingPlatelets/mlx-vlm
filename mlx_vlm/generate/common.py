@@ -333,14 +333,17 @@ def maybe_quantize_kv_cache(
 @contextlib.contextmanager
 def wired_limit(model: nn.Module, streams: Optional[List[mx.Stream]] = None):
     """Temporarily set the wired memory limit for generation."""
-    if not mx.metal.is_available():
+    if mx.default_device() == mx.cpu or not mx.metal.is_available():
+        yield
+        return
+    max_rec_size = mx.device_info().get("max_recommended_working_set_size")
+    if max_rec_size is None:
         yield
         return
 
     model_bytes = tree_reduce(
         lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc, model, 0
     )
-    max_rec_size = mx.device_info()["max_recommended_working_set_size"]
     if model_bytes > 0.9 * max_rec_size:
         model_mb = model_bytes // 2**20
         max_rec_mb = max_rec_size // 2**20

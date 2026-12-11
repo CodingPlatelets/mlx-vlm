@@ -1,4 +1,6 @@
 import unittest
+from ctypes import addressof, c_char
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,8 +15,9 @@ from mlx_vlm.apc import (
     snapshot_prompt_cache_row,
 )
 from mlx_vlm.models.base import slice_kv_sequence
-from mlx_vlm.models.qwen4_exp import qsa_kernel
-from mlx_vlm.models.qwen4_exp.language import Qwen4ExpQSAIndexer
+from mlx_vlm.models.qwen3_5.language import Qwen3_5RotaryEmbedding
+from mlx_vlm.models.qwen4_exp import fused_ops, qsa_kernel, qsa_kv_cache
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpQSAIndexer, Qwen4ExpRMSNorm
 from mlx_vlm.models.qwen4_exp.qsa_kernel import (
     QSAExecutionPlan,
     _decode_splits,
@@ -47,6 +50,28 @@ def _append(cache, batch, length, start, mrope=False):
         positions = positions[None] + mx.arange(3)[:, None, None]
     cache.update_indexer(keys[:, 0, :, :128], positions)
     cache.update_and_fetch(keys, values)
+
+
+def _lazy_qsa_fault():
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        # Metal compiles custom kernels when their graph is submitted.
+        kernel = mx.fast.metal_kernel(
+            name="qwen4_nvfp4_test_failed_pack",
+            input_names=["source"],
+            output_names=["out"],
+            source="out[0] = qwen4_nvfp4_injected_undefined_pack(source[0]);",
+        )
+        return kernel(
+            inputs=[mx.zeros((1,), dtype=mx.uint32)],
+            grid=(1, 1, 1),
+            threadgroup=(1, 1, 1),
+            output_shapes=[(1,)],
+            output_dtypes=[mx.uint32],
+        )[0]
+    # The local MLX CPU GatherMM rejects BF16 in eval_cpu.
+    x = mx.ones((1, 1, 1), dtype=mx.bfloat16)
+    indices = mx.zeros((1,), dtype=mx.uint32)
+    return mx.gather_mm(x, x, lhs_indices=indices, rhs_indices=indices, stream=mx.cpu)
 
 
 class QSAKVCacheTests(unittest.TestCase):
@@ -105,6 +130,291 @@ class QSAKVCacheTests(unittest.TestCase):
         )
         unpacked, _ = cache.dequantize(keys, values, dtype=mx.float32)
         self.assert_cache_tree_equal(expected[..., :16], unpacked)
+
+    def test_short_nvfp4_appends_match_native_packing_after_ragged_commit(self):
+        for batch_size in (1, 2):
+            cache = (
+                QSANVFP4KVCache(indexer_kv_dtype="fp8")
+                if batch_size == 1
+                else BatchQSANVFP4KVCache([0, 0], indexer_kv_dtype="fp8")
+            )
+            cache.reserve(512)
+            prefix = _kv_inputs(batch_size, 11)
+            cache.update_and_fetch(*prefix)
+            round_inputs = _kv_inputs(batch_size, 4)
+            txn = start_speculative_cache([cache], 4)
+            retained = cache.update_and_fetch(*round_inputs)
+            accepted = [1, 3][:batch_size]
+            txn.commit(accepted)
+
+            capacities = [plane.shape[2] for pair in (cache.keys, cache.values) for plane in pair]
+            saved = [
+                (cache if batch_size == 1 else cache.extract(i)).prefix_cache_snapshot()
+                for i in range(batch_size)
+            ]
+            for length in range(1, 9):
+                with self.subTest(batch=batch_size, length=length):
+                    txn = start_speculative_cache([cache], length)
+                    # Both head planes and feature rows retain non-contiguous strides.
+                    incoming = tuple(x[..., ::2, :] for x in _kv_inputs(batch_size, length * 2))
+                    cache.update_and_fetch(*incoming)
+                    self.assertEqual(
+                        [plane.shape[2] for pair in (cache.keys, cache.values) for plane in pair],
+                        capacities,
+                    )
+                    for i, keep in enumerate(accepted):
+                        row = cache if batch_size == 1 else cache.extract(i)
+                        self.assertEqual(row.offset, 11 + keep + length)
+                        expected = [
+                            mx.quantize(
+                                mx.concatenate((base[i:i + 1], draft[i:i + 1, :, :keep], new[i:i + 1]), axis=2),
+                                group_size=16, bits=4, mode="nvfp4",
+                            )
+                            for base, draft, new in zip(prefix, round_inputs, incoming)
+                        ]
+                        self.assert_cache_tree_equal(expected, row.state[:2])
+                    txn.abort()
+                    for i, snapshot in enumerate(saved):
+                        row = cache if batch_size == 1 else cache.extract(i)
+                        self.assert_cache_tree_equal(snapshot["state"], row.state)
+            original = tuple(
+                mx.quantize(mx.concatenate((old, draft), axis=2), group_size=16, bits=4, mode="nvfp4")
+                for old, draft in zip(prefix, round_inputs)
+            )
+            self.assert_cache_tree_equal(original, retained)
+
+    def test_failed_lazy_nvfp4_tail_leaves_committed_planes_reusable(self):
+        def quantize(x):
+            return mx.quantize(x, group_size=16, bits=4, mode="nvfp4")
+
+        def failed_pack(keys, values):
+            fault = _lazy_qsa_fault()
+            batch, heads, width, dim = keys.shape
+            codes = mx.broadcast_to(fault.reshape(()).astype(mx.uint32), (batch, heads, width, dim // 8))
+            scales = mx.zeros((batch, heads, width, dim // 16), dtype=mx.uint8)
+            return (codes, scales), (codes, scales)
+
+        for batch_size, committed in ((1, (11,)), (2, (9, 11))):
+            with self.subTest(batch=batch_size):
+                cache = QSANVFP4KVCache() if batch_size == 1 else BatchQSANVFP4KVCache([0, 0])
+                cache.reserve(512)
+                prefix = _kv_inputs(batch_size, 11)
+                cache.update_and_fetch(*prefix)
+                if batch_size == 2:
+                    cache.trim_right([2, 0])
+                mx.eval(cache.keys, cache.values)
+                owners = (*cache.keys, *cache.values)
+                incoming = _kv_inputs(batch_size, 4)
+
+                with self.assertRaisesRegex(RuntimeError, "GatherMM|qwen4_nvfp4_injected_undefined_pack"):
+                    with start_speculative_cache([cache], 4), patch.object(
+                        qsa_kv_cache, "_pack_nvfp4_tails", side_effect=failed_pack
+                    ):
+                        mx.eval(cache.update_and_fetch(*incoming))
+
+                for before, current in zip(owners, (*cache.keys, *cache.values), strict=True):
+                    self.assertIs(current, before)
+                for i, length in enumerate(committed):
+                    row = cache if batch_size == 1 else cache.extract(i)
+                    self.assertEqual(row.offset, length)
+                    mx.eval(row.state)
+                    expected = tuple(quantize(x[i:i + 1, :, :length]) for x in prefix)
+                    self.assert_cache_tree_equal(expected, row.state[:2])
+
+                accepted = (2, 3)[:batch_size]
+                with start_speculative_cache([cache], 4) as transaction:
+                    mx.eval(cache.update_and_fetch(*incoming))
+                    transaction.commit(accepted)
+                self.assertFalse(cache._kv_storage._rollback_guards)
+                for i, (length, count) in enumerate(zip(committed, accepted, strict=True)):
+                    row = cache if batch_size == 1 else cache.extract(i)
+                    self.assertEqual(row.offset, length + count)
+                    expected = tuple(
+                        quantize(mx.concatenate((old[i:i + 1, :, :length], new[i:i + 1, :, :count]), axis=2))
+                        for old, new in zip(prefix, incoming, strict=True)
+                    )
+                    self.assert_cache_tree_equal(expected, row.state[:2])
+
+    def test_failed_lazy_index_suffix_preserves_fp8_index_prefix_and_retry(self):
+        width, ratio = 4, 4
+
+        def fault_like(array):
+            return mx.broadcast_to(_lazy_qsa_fault().reshape(()).astype(array.dtype), array.shape)
+
+        for batch in (1, 2):
+            for plane in ("keys", "positions", "fp8_blocks"):
+                with self.subTest(batch=batch, failed_plane=plane):
+                    cache = (
+                        QSANVFP4KVCache(indexer_kv_dtype="fp8") if batch == 1 else
+                        BatchQSANVFP4KVCache([0, 0], indexer_kv_dtype="fp8")
+                    )
+                    cache.reserve(64)
+                    _append(cache, batch, 12, 0)
+                    blocks = mx.ones((batch, 1, 3, 128), dtype=mx.bfloat16)
+                    cache.append_index_blocks(blocks, ratio)
+                    ends = (12,) if batch == 1 else (9, 12)
+                    if batch > 1:
+                        cache.trim_right([3, 0])
+                    mx.eval(cache.evaluation_state())
+                    before = []
+                    for i in range(batch):
+                        row = cache if batch == 1 else cache.extract(i)
+                        before.append(tuple(mx.array(x.tolist(), dtype=x.dtype) for x in row._index_state[:3]))
+                    incoming_keys = mx.full((batch, width, 128), 2, dtype=mx.bfloat16)
+                    positions = mx.array(ends, dtype=mx.int32)[:, None] + mx.arange(width)
+                    encoded = mx.to_fp8(mx.full((batch, 1, 1, 128), 2, dtype=mx.bfloat16))
+                    firsts = tuple(end // ratio for end in ends)
+                    counts = tuple(first + 1 for first in firsts)
+
+                    with self.assertRaisesRegex(RuntimeError, "GatherMM|qwen4_nvfp4_injected_undefined_pack"):
+                        with start_speculative_cache([cache], width):
+                            raw, full_positions = cache.update_indexer(
+                                fault_like(incoming_keys) if plane == "keys" else incoming_keys,
+                                fault_like(positions) if plane == "positions" else positions,
+                            )
+                            if plane == "fp8_blocks":
+                                # Inject a genuinely lazy failure at the output of the FP8 pool.
+                                norm = SimpleNamespace(training=False, weight=mx.ones(128), eps=1e-5)
+                                rotary = SimpleNamespace(
+                                    fused_apply=True, pairing="half_split", dim=2,
+                                    inv_freq=mx.ones(1), position_selector=mx.zeros(1, mx.int32),
+                                )
+                                with (
+                                    patch.object(qsa_kernel, "_metal_available", return_value=True),
+                                    patch.object(qsa_kernel, "_metal_kernel", return_value=lambda **_: [fault_like(encoded)]),
+                                ):
+                                    pooled = qsa_kernel.fuse_decode_index_blocks(
+                                        cache, raw, full_positions, mx.zeros((batch,), mx.int32),
+                                        firsts, counts, 1, ratio, norm, rotary,
+                                    )
+                                self.assertIsNotNone(pooled)
+                            mx.eval(cache.evaluation_state())
+
+                    for i, end in enumerate(ends):
+                        row = cache if batch == 1 else cache.extract(i)
+                        self.assertEqual(row.index_offset, end)
+                        self.assert_cache_tree_equal(before[i], row._index_state[:3])
+
+                    with start_speculative_cache([cache], width) as transaction:
+                        cache.update_indexer(incoming_keys, positions)
+                        if batch == 1:
+                            cache.append_index_blocks(encoded, ratio, encoded=True)
+                        else:
+                            cache.store_index_blocks(encoded, ratio, firsts, counts, encoded=True)
+                        cache.update_and_fetch(*_kv_inputs(batch, width))
+                        mx.eval(cache.evaluation_state())
+                        transaction.commit([width] * batch)
+
+                    for i, end in enumerate(ends):
+                        row = cache if batch == 1 else cache.extract(i)
+                        self.assertEqual(row.index_offset, end + width)
+                        old_keys, old_positions, old_blocks = before[i]
+                        expected = (
+                            mx.concatenate((old_keys, incoming_keys[i:i + 1]), axis=1),
+                            mx.concatenate((old_positions, positions[i:i + 1]), axis=-1),
+                            mx.concatenate((old_blocks, encoded[i:i + 1]), axis=2),
+                        )
+                        self.assert_cache_tree_equal(expected, row._index_state[:3])
+
+    def test_failed_speculative_write_preserves_committed_nvfp4_and_retry(self):
+        for batch, primitive in ((1, "SliceUpdate"), (2, "ScatterAxis"), (2, None)):
+            with self.subTest(batch=batch, primitive=primitive):
+                width = 4
+                cache = QSANVFP4KVCache() if batch == 1 else BatchQSANVFP4KVCache([0, 0])
+                cache.reserve(64)
+                prefix = _kv_inputs(batch, 12)
+                mx.eval(cache.update_and_fetch(*prefix))
+                ends = (12,) if batch == 1 else (9, 12)
+                if batch == 2:
+                    cache.trim_right([3, 0])
+                incoming = _kv_inputs(batch, width)
+
+                if primitive is not None:
+                    # Fail submission after the fourth plane's wrapper has
+                    # adopted the new primitive, while other writes succeed.
+                    target = cache.values[1]
+                    evaluate_name = "async_eval" if qsa_kv_cache._metal_available() else "eval"
+                    evaluate = getattr(mx, evaluate_name)
+
+                    def fail_write(*arrays):
+                        if any(array is target for array in arrays):
+                            graph = StringIO()
+                            mx.export_to_dot(graph, target)
+                            if primitive in graph.getvalue():
+                                evaluate(*(array for array in arrays if array is not target))
+                                raise RuntimeError(f"injected {primitive} submission failure")
+                        return evaluate(*arrays)
+
+                    fault = patch.object(mx, evaluate_name, side_effect=fail_write)
+                    error = f"injected {primitive}"
+                else:
+                    scatter = mx.put_along_axis
+                    calls = 0
+
+                    def fail_scatter(*args, **kwargs):
+                        nonlocal calls
+                        calls += 1
+                        candidate = scatter(*args, **kwargs)
+                        if calls == 4:
+                            return mx.depends(candidate, _lazy_qsa_fault())
+                        return candidate
+
+                    fault = patch.object(mx, "put_along_axis", side_effect=fail_scatter)
+                    error = "GatherMM|qwen4_nvfp4_injected_undefined_pack"
+
+                with self.assertRaisesRegex(RuntimeError, error):
+                    with start_speculative_cache([cache], width), fault:
+                        cache.update_and_fetch(*incoming)
+                        mx.eval(cache.evaluation_state())
+
+                def check_prefix(with_tail=False):
+                    for i, end in enumerate(ends):
+                        row = cache if batch == 1 else cache.extract(i)
+                        self.assertEqual(row.offset, end + (width if with_tail else 0))
+                        expected = []
+                        for old, new in zip(prefix, incoming, strict=True):
+                            keys = old[i:i + 1, :, :end]
+                            if with_tail:
+                                keys = mx.concatenate((keys, new[i:i + 1]), axis=2)
+                            expected.append(QSANVFP4KVCache.pack(keys))
+                        self.assert_cache_tree_equal(tuple(expected), row.state[:2])
+
+                check_prefix()
+                with start_speculative_cache([cache], width) as transaction:
+                    mx.eval(cache.update_and_fetch(*incoming))
+                    transaction.commit([width] * batch)
+                check_prefix(with_tail=True)
+
+    def test_speculative_nvfp4_append_donates_preallocated_long_prefix(self):
+        def addresses(cache):
+            result = []
+            for plane in (*cache.keys, *cache.values):
+                with memoryview(plane) as view:
+                    result.append(addressof(c_char.from_buffer(view)))
+            return result
+
+        for batch, trim in ((1, 0), (2, 0), (2, 3)):
+            with self.subTest(batch=batch, trim=trim):
+                cache = QSANVFP4KVCache() if batch == 1 else BatchQSANVFP4KVCache([0, 0])
+                cache.reserve(44_016)
+                prefix = mx.zeros((batch, 2, 44_000, 256), dtype=mx.bfloat16)
+                mx.eval(cache.update_and_fetch(prefix, prefix))
+                if trim:
+                    cache.trim_right([trim, 0])
+                backing = cache.evaluation_state()
+                self.assertIs(backing[0], cache.keys)
+                self.assertIs(backing[1], cache.values)
+                self.assertGreater(backing[0][0].shape[2], cache.size())
+                del backing
+                before = addresses(cache)
+                tail = _kv_inputs(batch, 4)
+                with start_speculative_cache([cache], 4) as transaction:
+                    mx.eval(cache.update_and_fetch(*tail))
+                    self.assertEqual(addresses(cache), before)
+                    transaction.commit([4] * batch)
+                self.assertEqual(cache.size(), 44_004)
+                if batch == 2:
+                    self.assertEqual(cache.row_ends, (44_004 - trim, 44_004))
 
     def test_index_capacity_and_complete_blocks_survive_trim(self):
         for cls in (QSAKVCache, QSANVFP4KVCache):
@@ -321,6 +631,49 @@ class QSAIndexerTests(unittest.TestCase):
             list(range(blocks - 9, blocks - 1)), list(range(blocks - 8, blocks)),
             list(range(24, 32)),
         ])
+
+    @unittest.skipUnless(mx.metal.is_available(), "Metal device required")
+    def test_short_fp8_pool_matches_separate_rms_and_mrope(self):
+        norm = Qwen4ExpRMSNorm(128)
+        norm.weight = mx.random.uniform(-0.2, 0.2, (128,))
+        norm.eval()
+        rotary = Qwen3_5RotaryEmbedding(64)
+        for batch_size in (1, 2):
+            pads = (0, 1)[:batch_size]
+            firsts = (2, 3)[:batch_size]
+            counts = (4, 4)[:batch_size]
+            left = mx.array(pads, dtype=mx.int32)
+            keys = mx.random.normal((batch_size, 18, 256)).astype(mx.bfloat16)[..., ::2]
+            positions = mx.broadcast_to(mx.arange(18)[None], (batch_size, 18))
+            block_starts = left[:, None] + 4 * (
+                mx.array(firsts, dtype=mx.int32)[:, None] + mx.arange(2)[None]
+            )
+            for full_positions in (positions, positions[None] * (1 + mx.arange(3)[:, None, None])):
+                with self.subTest(batch=batch_size, rank=full_positions.ndim):
+                    cache = (
+                        QSANVFP4KVCache(indexer_kv_dtype="fp8")
+                        if batch_size == 1 else BatchQSANVFP4KVCache(pads, indexer_kv_dtype="fp8")
+                    )
+                    prefix = mx.zeros((batch_size, 1, max(firsts), 128), dtype=keys.dtype)
+                    if batch_size == 1:
+                        cache.append_index_blocks(prefix, 4)
+                    else:
+                        cache.store_index_blocks(prefix, 4, (0, 0), firsts)
+
+                    starts = mx.minimum(block_starts, positions.shape[-1] - 1)
+                    if full_positions.ndim == 3:
+                        starts = mx.broadcast_to(starts[None], (3, *starts.shape))
+                    block_positions = mx.take_along_axis(full_positions, starts, axis=-1)
+                    pooled = fused_ops.index_pool_and_norm(norm, keys, block_starts, 2, 4)[:, None]
+                    rotated, _ = rotary.apply_rotary(pooled, pooled, block_positions)
+                    expected = mx.to_fp8(rotated)
+                    actual = qsa_kernel.fuse_decode_index_blocks(
+                        cache, keys, full_positions, left, firsts, counts, 2, 4, norm, rotary
+                    )
+                    for b, (start, count) in enumerate(zip(firsts, counts)):
+                        self.assertTrue(
+                            mx.array_equal(actual[b, :, start:count], expected[b, :, :count - start]).item()
+                        )
 
     def test_ragged_pool_and_rollback_keep_indexer_selections_aligned(self):
 
@@ -898,20 +1251,23 @@ class QSAMetalAttentionTests(unittest.TestCase):
         self.assertTrue(mx.array_equal(mx.where(unmasked, expected, actual), expected).item())
 
     def test_fp8_index_scores_match_unpacked_float_reference(self):
-        pooled = mx.random.normal((2, 1, 1095, 128)).astype(mx.bfloat16)
+        pooled = mx.random.normal((2, 1, 1095, 256)).astype(mx.bfloat16)
+        fp8 = mx.to_fp8(pooled)
         for length in (2, 4, 7, 64):
             queries = mx.random.normal((2, 4, length, 128)).astype(mx.bfloat16)
-            for keys in (pooled[:, :, :1039], mx.to_fp8(pooled)[:, :, :1039]):
-                with self.subTest(length=length, precision=keys.dtype):
-                    plain = (
-                        mx.from_fp8(keys, dtype=mx.float32)
-                        if keys.dtype == mx.uint8 else keys.astype(mx.float32)
-                    )
-                    products = queries.astype(mx.float32) @ plain.transpose(0, 1, 3, 2)
-                    ref = mx.sum(mx.maximum(products, 0), axis=1) / 128**0.5
-                    self.assertTrue(
-                        mx.allclose(score_index_blocks(queries, keys), ref, atol=2e-6, rtol=5e-6).item()
-                    )
+            for keys in (pooled, fp8):
+                for features in (slice(128), slice(None, None, 2)):
+                    view = keys[:, :, :1039, features]
+                    with self.subTest(length=length, precision=view.dtype, features=features):
+                        self._assert_index_score_reference(queries, view)
+
+    def _assert_index_score_reference(self, queries, keys):
+        plain = mx.from_fp8(keys, dtype=mx.float32) if keys.dtype == mx.uint8 else keys.astype(mx.float32)
+        products = queries.astype(mx.float32) @ plain.transpose(0, 1, 3, 2)
+        ref = mx.sum(mx.maximum(products, 0), axis=1) / 128**0.5
+        self.assertTrue(
+            mx.allclose(score_index_blocks(queries, keys), ref, atol=2e-6, rtol=5e-6).item()
+        )
 
 
 _DIRECT_SCALE = 256**-0.5
@@ -1035,6 +1391,25 @@ class QSADirectMetalTests(unittest.TestCase):
     def setUp(self):
         if not qsa_kernel._nax_available():
             self.skipTest("Requires NAX")
+
+    def test_wide_prefill_gate_preserves_separate_sigmoid_rounding(self):
+        batch, heads, length, dim = 2, 16, 33, 256
+        query = mx.random.normal((batch, heads, length, dim)).astype(mx.bfloat16)
+        k, v = _kv_inputs(batch, 148)
+        keys = mx.quantize(k, **_DIRECT_NVFP4)
+        values = mx.quantize(v, **_DIRECT_NVFP4)
+        ends = mx.broadcast_to(mx.arange(100, 100 + length, dtype=mx.int32), (batch, length))
+        blocks = mx.broadcast_to(mx.arange(32, dtype=mx.int32), (batch, length, 32))
+        gate = mx.random.normal((batch, length, heads * dim * 2)).astype(query.dtype)[..., ::2]
+        head_gate = gate.reshape(batch, length, heads, dim).transpose(0, 2, 1, 3)
+        kwargs = dict(scale=_DIRECT_SCALE, block_size=4)
+        before_gate = qsa_sparse_attention(query, keys, values, blocks, ends, **kwargs)
+        expected = before_gate * mx.sigmoid(head_gate)
+        for gates in (gate, head_gate):
+            with patch.object(qsa_kernel, "_metal_kernel", wraps=qsa_kernel._metal_kernel) as kernels:
+                actual = qsa_sparse_attention(query, keys, values, blocks, ends, gate=gates, **kwargs)
+            self.assertIn("prefill_nax_wide_gated", [call.args[0] for call in kernels.call_args_list])
+            self.assertTrue(mx.array_equal(actual, expected).item())
 
     def test_direct_planner_preserves_masks_and_clips_physical_tail(self):
         length, key_length, topk = 17, 752, 32
