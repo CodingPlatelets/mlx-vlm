@@ -9,6 +9,7 @@ coordinator, adapted to MLX's contiguous runtime cache objects.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
@@ -18,6 +19,30 @@ from .apc_adapters import (
     cache_memory_components,
 )
 from .models.cache import CacheMemory
+
+
+# A streaming checkpoint callback and a batched prompt can both reach the
+# same manager. Only stores made inside this prompt's scope should defer.
+_CheckpointWrites = List[Callable[[], None]]
+_checkpoint_writes: ContextVar[Optional[_CheckpointWrites]] = ContextVar(
+    "apc_checkpoint_writes", default=None
+)
+
+
+@contextmanager
+def defer_checkpoint_writes(writes: _CheckpointWrites):
+    token = _checkpoint_writes.set(writes)
+    try:
+        yield
+    finally:
+        _checkpoint_writes.reset(token)
+
+
+def submit_checkpoint_writes(writes: _CheckpointWrites) -> None:
+    """Finish detached copies on their producer before the writer sees them."""
+    for submit in writes:
+        submit()
+    writes.clear()
 
 
 class PrefillMemoryPlan:
@@ -425,7 +450,7 @@ class APCCoordinator:
         # Batch extraction can itself allocate a full row before store_exact_cache
         # decides whether it can afford another retained snapshot.
         if _prompt_cache_is_batch_shaped(prompt_cache):
-            if self.manager.disk is not None:
+            if self.manager.disk is not None and _checkpoint_writes.get() is None:
                 self.manager.disk.flush()
             if not self.manager._make_room(_cache_nbytes(prompt_cache)):
                 with self.manager.lock:

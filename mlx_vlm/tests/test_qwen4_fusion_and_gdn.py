@@ -421,6 +421,106 @@ class TestQwen4Fusion(unittest.TestCase):
                     self.assertArrayEqual(output, singleton)
                     self.assertArrayEqual(_target_verify_linear(linear, x), singleton)
 
+    def test_retiled_moe_projection_launch_and_vjp(self):
+        widths = (256, 1, 512, 512)
+        dtype = mx.bfloat16
+        weights = [mx.random.normal((width, 2048)).astype(dtype) for width in widths]
+        padded = [mx.pad(w, ((0, 0), (1, 3)))[:, 1:2049] for w in weights]
+        mx.eval(weights, padded)
+        metal_kernel = exact_verify._dense_verify_kernel(len(widths)) if _METAL else None
+
+        def reference(x, *weights):
+            return [x @ weight.T for weight in weights]
+
+        def check_launch(*, inputs, grid, threadgroup, template, **kwargs):
+            self.assertEqual(threadgroup, (64, 1, 1))
+            self.assertEqual(grid[0] // threadgroup[0], 161)
+            plan = dict(template)
+            self.assertEqual(tuple(plan[f"Blocks{i}"] for i in range(4)), (32, 1, 64, 64))
+            self.assertEqual(grid[2], (plan["R"] + plan["Rows"] - 1) // plan["Rows"])
+            if metal_kernel is not None:
+                return metal_kernel(
+                    inputs=inputs,
+                    grid=grid,
+                    threadgroup=threadgroup,
+                    template=template,
+                    **kwargs,
+                )
+            return [mx.stop_gradient(output) for output in reference(*inputs)]
+
+        for batch in (1, 2):
+            for length in (1, 2, 3, 4):
+                with self.subTest(batch=batch, length=length):
+                    x = mx.random.normal((batch, length, 2048)).astype(dtype)
+                    with patch.object(
+                        exact_verify, "_dense_verify_kernel", return_value=check_launch
+                    ):
+                        project = exact_verify._dense_verify_projection.__wrapped__(
+                            x.shape, dtype, widths
+                        )
+                    cotangents = [
+                        mx.random.normal((batch, length, width)).astype(dtype)
+                        for width in widths
+                    ]
+                    pitched = mx.pad(x, ((0, 0), (0, 0), (1, 3)))[..., 1:2049]
+                    for primals in ([x, *weights], [pitched, *padded]):
+                        _, actual = mx.vjp(project, primals, cotangents)
+                        _, expected = mx.vjp(reference, primals, cotangents)
+                        for grad, expected_grad in zip(actual, expected, strict=True):
+                            self.assertArrayEqual(
+                                grad.view(mx.uint16), expected_grad.view(mx.uint16)
+                            )
+
+    @unittest.skipUnless(_METAL, "Requires Metal")
+    def test_retiled_moe_projection_preserves_singleton_bits(self):
+        widths = (256, 1, 512, 512)
+        dtype = mx.bfloat16
+        packed = mx.random.normal((sum(widths), 2048)).astype(dtype)
+        x = mx.random.normal((2, 4, 2048)).astype(dtype)
+        for row in (0, widths[0]):
+            # Both GEMV and dot can lose this residual during FP32 reduction.
+            packed[row] = mx.zeros((2048,), dtype=dtype)
+            packed[row, 0] = 1
+            packed[row, 128] = 2 ** -25
+            packed[row, 1024] = -1
+        for column in (0, 128, 1024):
+            x[..., column] = 1
+        x_padded = mx.pad(x, ((0, 0), (0, 0), (1, 3)))
+        packed_padded = mx.pad(packed, ((0, 0), (1, 3)))
+        mx.eval(x, packed, x_padded, packed_padded)
+
+        for pitched in (False, True):
+            inputs = x_padded[..., 1:2049] if pitched else x
+            backing = packed_padded[:, 1:2049] if pitched else packed
+            weights = tuple(mx.split(backing, (256, 257, 769), axis=0))
+            # Standalone launches use the existing singleton tiling for each
+            # projection. Cache their results for every B and T prefix below.
+            expected = [
+                mx.concatenate(
+                    [
+                        exact_speculative_verify_weight(
+                            weight, inputs[b : b + 1, t : t + 1]
+                        )
+                        for b in range(2)
+                        for t in range(4)
+                    ]
+                ).reshape(2, 4, -1)
+                for weight in weights
+            ]
+            self.assertArrayEqual(expected[0][..., 0], mx.zeros((2, 4), dtype=dtype))
+            for batch in (1, 2):
+                for length in (1, 2, 3, 4):
+                    with self.subTest(pitched=pitched, batch=batch, length=length):
+                        actual = exact_verify.exact_speculative_verify_weights(
+                            weights, inputs[:batch, :length]
+                        )
+                        self.assertIsNotNone(actual)
+                        for output, singleton in zip(actual, expected):
+                            self.assertArrayEqual(
+                                output.view(mx.uint16),
+                                singleton[:batch, :length].view(mx.uint16),
+                            )
+
     @unittest.skipUnless(_METAL, "Requires Metal")
     def test_narrow_gdn_split_k_matches_native_cancellation(self):
         if (
@@ -474,7 +574,10 @@ class TestQwen4Fusion(unittest.TestCase):
                 )
                 mx.eval(storage)
                 weights = storage[weight_offset:].reshape(weight.shape)
-            for batch, length in ((1, 1), (1, 4), (2, 1), (2, 4), (3, 3)):
+            for batch, length in (
+                (1, 1), (1, 2), (1, 3), (1, 4),
+                (2, 1), (2, 2), (2, 3), (2, 4), (3, 3),
+            ):
                 with self.subTest(
                     batch=batch, length=length, layout=layout,
                     x_offset=x_offset, weight_offset=weight_offset,
@@ -638,23 +741,23 @@ class TestQwen4Fusion(unittest.TestCase):
         self.assertArrayEqual(added, expected_hidden + ple)
         self.assertArrayEqual(prepared, norm(expected_hidden + ple))
 
-        injected, inv_rms = fused.inject_and_norm(
+        injected, prepared = fused.inject_and_norm(
             mixed, hidden, weights, layer.hc_norm, defer_norm=True
         )
         self.assertArrayEqual(injected, expected_hidden)
-        self.assertEqual(inv_rms.shape, (2, 4, 4))
-        self.assertEqual(inv_rms.dtype, mx.float32)
-        deferred = verifier._hyper_connection(layer, injected, normed=inv_rms)
+        self.assertEqual(prepared.shape, injected.shape)
+        self.assertEqual(prepared.dtype, injected.dtype)
+        from_injection = verifier._hyper_connection(layer, injected, normed=prepared)
         materialized = verifier._hyper_connection(layer, injected, normed=layer.hc_norm(injected))
-        self.assertArrayEqual(deferred[0], materialized[0])
-        self.assertArrayEqual(deferred[2], materialized[2])
+        self.assertArrayEqual(from_injection[0], materialized[0])
+        self.assertArrayEqual(from_injection[2], materialized[2])
 
-        added, inv_rms = fused.add_and_norm(injected, ple, layer.hc_norm, defer_norm=True)
+        added, prepared = fused.add_and_norm(injected, ple, layer.hc_norm, defer_norm=True)
         self.assertArrayEqual(added, expected_hidden + ple)
-        deferred = verifier._hyper_connection(layer, added, normed=inv_rms)
+        from_add = verifier._hyper_connection(layer, added, normed=prepared)
         materialized = verifier._hyper_connection(layer, added, normed=layer.hc_norm(added))
-        self.assertArrayEqual(deferred[0], materialized[0])
-        self.assertArrayEqual(deferred[2], materialized[2])
+        self.assertArrayEqual(from_add[0], materialized[0])
+        self.assertArrayEqual(from_add[2], materialized[2])
 
     @unittest.skipUnless(_METAL, "Requires Metal")
     def test_hc_native_prefill_matches_reference_with_partial_and_full_tiles(self):

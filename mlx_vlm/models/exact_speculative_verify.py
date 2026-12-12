@@ -506,6 +506,19 @@ def _dense_verify_projection(shape, dtype, widths):
     batch, length, dimensions = shape
     rows = batch * length
     groups = 8 if any(dimensions >= 16 * n or n >= 4096 for n in widths) else 4
+    if (
+        dtype == mx.bfloat16
+        and length <= 4
+        and dimensions <= 2048
+        and 1 in widths
+        and len(widths) > 1
+        and all(n == 1 or (4 <= n < 4096 and dimensions < 16 * n) for n in widths)
+        and sum((n + 31) // 32 for n in widths) < 64
+    ):
+        # Spread a sparse sibling grid over more cores. The dot has at most
+        # two 1024-wide partials, and each other SIMD group owns four outputs
+        # with no cross-group reduction.
+        groups = 2
     tile_rows = min(rows, 4)
     # Each eligible tile uses the singleton reduction across its own rows.
     native_narrow_split = (

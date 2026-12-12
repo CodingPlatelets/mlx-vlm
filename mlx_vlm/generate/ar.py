@@ -21,6 +21,7 @@ from tqdm import tqdm
 
 from .. import apc as _apc
 from .._generation_stream import on_generation_stream
+from ..apc_coordinator import defer_checkpoint_writes, submit_checkpoint_writes
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..kv_quant import NVFP4_SCHEME, apc_quant_config, qsa_cache_identity
 from ..models import cache
@@ -472,6 +473,7 @@ def generate_step(
             return y, logprobs.squeeze(0) if logprobs.shape[0] == 1 else logprobs
 
     prompt_len = apc_prefill_prefix_len + input_ids.shape[-1]
+    checkpoint_writes = []
     admitted_step_size = prefill_step_size
     prefill_admission = (
         apc_prefill.prefill_admission(
@@ -601,7 +603,8 @@ def generate_step(
                             prompt_cache, apc_prefill_prefix_len + processed_tokens
                         )
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
-                        prompt_cache_checkpoint(processed_tokens, prompt_cache)
+                        with defer_checkpoint_writes(checkpoint_writes):
+                            prompt_cache_checkpoint(processed_tokens, prompt_cache)
                         checkpoint_lengths.pop(0)
                     inputs_embeds = inputs_embeds[:, n_to_process:]
                     input_ids = input_ids[:, n_to_process:]
@@ -620,7 +623,7 @@ def generate_step(
     # Speculative decoding
     if draft_model is not None:
         last_outputs = speculative_prefill.finish(last_outputs)
-        yield from run_speculative_rounds(
+        rounds = run_speculative_rounds(
             model,
             draft_model,
             prompt_cache,
@@ -636,6 +639,20 @@ def generate_step(
             thinking_budget_criteria=thinking_budget_criteria,
             stop_check=stop_check,
         )
+        if not checkpoint_writes:
+            yield from rounds
+            return
+        # The first bonus token belongs to the speculative iterator. Close it
+        # even if the caller stops at that yield, before delegation resumes.
+        with contextlib.closing(rounds):
+            try:
+                first = next(rounds, None)
+                if first is None:
+                    return
+                yield first
+            finally:
+                submit_checkpoint_writes(checkpoint_writes)
+            yield from rounds
         return
 
     n = 0
@@ -649,12 +666,20 @@ def generate_step(
         if n == 0:
             mx.eval(y)
         if n == max_tokens:
+            if checkpoint_writes:  # Zero-token requests have no publication.
+                submit_checkpoint_writes(checkpoint_writes)
             break
 
         if (n + 1) % DEFAULT_CACHE_EVAL_INTERVAL == 0:
             mx.eval([c.state for c in prompt_cache])
 
-        yield y.item(), logprobs
+        try:
+            yield y.item(), logprobs
+        finally:
+            # Backpressure can serialize on this thread. Resume (or close)
+            # only after the caller has received the first token.
+            if checkpoint_writes:
+                submit_checkpoint_writes(checkpoint_writes)
         if n % 256 == 0:
             mx.clear_cache()
 
@@ -1217,6 +1242,14 @@ def _sample_batch_tokens(
     return tokens, logprobs
 
 
+def _submit_standalone_checkpoints(batch):
+    # Direct PromptProcessingBatch.generate() callers have no BatchGenerator
+    # to own the post-publication work. A finished batch has no rows left.
+    writes = getattr(batch, "_checkpoint_writes", None)
+    if writes and all(batch._num_tokens):
+        submit_checkpoint_writes(writes)
+
+
 class GenerationBatch:
     """
     Batched token generator with double-buffered pipelining.
@@ -1630,6 +1663,7 @@ class GenerationBatch:
 
     def next(self) -> List[Response]:
         """Generate the next batch of tokens."""
+        _submit_standalone_checkpoints(self)
         if not self.uids:
             return []
 
@@ -2032,6 +2066,7 @@ class SpeculativeGenerationBatch:
         )
 
     def next(self) -> List[GenerationBatch.Response]:
+        _submit_standalone_checkpoints(self)
         if len(self) == 0:
             return []
 
@@ -2248,6 +2283,7 @@ class PromptProcessingBatch:
 
         # APC metadata used for post-prefill block harvest (per-row).
         self._apc_meta = apc_meta or []
+        self._checkpoint_writes = []
         self._apc_manager = apc_manager
         self._apc_coordinator = apc_coordinator
         self._prefill_extra_reserve_bytes = (
@@ -2450,6 +2486,7 @@ class PromptProcessingBatch:
         self._total_prompt_tokens = sum(self._suffix_lens)
 
         if not keep:
+            submit_checkpoint_writes(self._checkpoint_writes)
             self.prompt_cache.clear()
         for c in self.prompt_cache:
             c.filter(keep_arr)
@@ -2701,7 +2738,8 @@ class PromptProcessingBatch:
                 max(self._cached_tokens_per_row) + self._processed_prompt_columns,
                 batch_size=len(self.uids),
             )
-        self._store_apc_exact_checkpoints()
+        with defer_checkpoint_writes(self._checkpoint_writes):
+            self._store_apc_exact_checkpoints()
         self._inputs_embeds = self._inputs_embeds[:, n:]
         with mx.stream(mx.cpu):
             self._input_ids = self._input_ids[:, n:]
@@ -2939,22 +2977,24 @@ class PromptProcessingBatch:
                         continue
                     coordinator = getattr(self, "_apc_coordinator", None)
                     if coordinator is not None:
-                        coordinator.commit(
-                            self.prompt_cache,
-                            meta["full_input_ids"],
-                            batch_idx=batch_idx,
-                            extra_hash=meta.get("extra_hash", 0),
-                            skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
-                        )
+                        with defer_checkpoint_writes(self._checkpoint_writes):
+                            coordinator.commit(
+                                self.prompt_cache,
+                                meta["full_input_ids"],
+                                batch_idx=batch_idx,
+                                extra_hash=meta.get("extra_hash", 0),
+                                skip_first_n_tokens=meta.get("prefix_len", 0),
+                                blocks_in_use=meta.get("apc_blocks", []),
+                            )
                     elif self._apc_mode == "exact":
                         prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
                         if prompt_cache is not None:
-                            self._apc_manager.store_exact_cache(
-                                meta["full_input_ids"],
-                                prompt_cache,
-                                extra_hash=meta.get("extra_hash", 0),
-                            )
+                            with defer_checkpoint_writes(self._checkpoint_writes):
+                                self._apc_manager.store_exact_cache(
+                                    meta["full_input_ids"],
+                                    prompt_cache,
+                                    extra_hash=meta.get("extra_hash", 0),
+                                )
                         self._apc_manager.release(meta.get("apc_blocks", []))
                     else:
                         _apc.commit_prefix_blocks(
@@ -2973,6 +3013,9 @@ class PromptProcessingBatch:
                     if meta is not None:
                         self._apc_manager.release(meta.get("apc_blocks", []))
 
+        if self._checkpoint_writes:
+            gen_batch._checkpoint_writes = self._checkpoint_writes
+            self._checkpoint_writes = []
         self.uids = []
         self.prompt_cache = []
         self._token_context = []
@@ -3155,6 +3198,9 @@ class BatchGenerator:
             greedy_sampling=self.greedy_sampling,
         )
         self._prompt_batch: Optional[PromptProcessingBatch] = None
+        # Each prompt owns its writes until all of its first tokens have
+        # crossed the public decode boundary (or the rows are cancelled).
+        self._checkpoint_publications = []
         self._unprocessed_sequences = []
         self._queued_ple_prefetch = {}
 
@@ -3701,6 +3747,12 @@ class BatchGenerator:
         )
         if callable(close_prefetch):
             close_prefetch()
+        pending = getattr(getattr(self, "_prompt_batch", None), "_checkpoint_writes", None)
+        if pending or getattr(self, "_checkpoint_publications", None):
+            with mx.stream(self._stream):
+                if pending:
+                    submit_checkpoint_writes(pending)
+                self._submit_published_checkpoints(closing=True)
         if getattr(self, "_wire_stack", None) is not None:
             self._wire_stack.close()
             self._wire_stack = None
@@ -3788,6 +3840,9 @@ class BatchGenerator:
                 idx = self._generation_batch.uids.index(uid)
                 keep = [i for i in range(len(self._generation_batch.uids)) if i != idx]
                 self._generation_batch.filter(keep)
+                for waiting, _ in self._checkpoint_publications:
+                    waiting.discard(uid)
+                self._submit_published_checkpoints()
                 return True
 
             return False
@@ -3799,23 +3854,15 @@ class BatchGenerator:
         APC can reuse any completed prefill checkpoints. No output is lost.
         """
         with mx.stream(self._stream):
-            if (
-                isinstance(self._generation_batch, GenerationBatch)
-                and uid in self._generation_batch.uids
+            batch = self._generation_batch
+            if uid in batch.uids and (
+                isinstance(batch, GenerationBatch)
+                or (isinstance(batch, SpeculativeGenerationBatch) and batch.can_extend)
             ):
                 self._resume_inputs.pop(uid, None)
-                return self._generation_batch.extract(uid)
-            if (
-                isinstance(self._generation_batch, SpeculativeGenerationBatch)
-                and self._generation_batch.can_extend
-                and uid in self._generation_batch.uids
-            ):
-                self._resume_inputs.pop(uid, None)
-                return self._generation_batch.extract(uid)
-            if isinstance(
-                self._generation_batch, SpeculativeGenerationBatch
-            ) and self._generation_batch.uids == [uid]:
-                checkpoint = self._generation_batch
+                checkpoint = batch.extract(uid)
+            elif isinstance(batch, SpeculativeGenerationBatch) and batch.uids == [uid]:
+                checkpoint = batch
                 self._generation_batch = GenerationBatch.empty(
                     self.model,
                     self.sampler,
@@ -3824,19 +3871,27 @@ class BatchGenerator:
                     self.top_logprobs_k,
                     self.greedy_sampling,
                 )
-                return checkpoint
-            sequence = self._resume_inputs.get(uid)
-            if sequence is None:
-                raise ValueError("The request has no resumable decode state")
-            if not self.remove(uid):
-                raise ValueError("The request is no longer scheduled")
-            return sequence
+            else:
+                sequence = self._resume_inputs.get(uid)
+                if sequence is None:
+                    raise ValueError("The request has no resumable decode state")
+                if not self.remove(uid):
+                    raise ValueError("The request is no longer scheduled")
+                return sequence
+            # A paused row may be discarded without returning to this engine.
+            # Share its publication record so peers cannot wait on it forever.
+            for publication in self._checkpoint_publications:
+                if uid in publication[0]:
+                    checkpoint._apc_publication = publication
+                    break
+            return checkpoint
 
     def resume(self, checkpoint):
         """Admit a checkpoint after the caller checks concurrency/memory limits."""
         with mx.stream(self._stream):
             if isinstance(checkpoint, (GenerationBatch, SpeculativeGenerationBatch)):
                 self._extend_generation_batch(checkpoint)
+                checkpoint.__dict__.pop("_apc_publication", None)
             else:
                 uid = checkpoint[0]
                 self._resume_inputs[uid] = checkpoint
@@ -3846,6 +3901,12 @@ class BatchGenerator:
     def discard(checkpoint):
         """Release a detached row, including a speculative iterator's closure."""
         if isinstance(checkpoint, (GenerationBatch, SpeculativeGenerationBatch)):
+            publication = checkpoint.__dict__.pop("_apc_publication", None)
+            if publication is not None:
+                waiting, writes = publication
+                waiting.difference_update(checkpoint.uids)
+                if not waiting:
+                    submit_checkpoint_writes(writes)
             checkpoint.filter([])
 
     @property
@@ -3930,15 +3991,32 @@ class BatchGenerator:
             return []
 
         prompt_responses = self._prompt_batch_progress(batch)
+        writes = getattr(gen_batch, "_checkpoint_writes", None)
+        if writes:
+            self._checkpoint_publications.append((set(gen_batch.uids), writes))
+            gen_batch._checkpoint_writes = None
         self._extend_generation_batch(gen_batch)
         self._prompt_batch = None
         mx.clear_cache()
         return prompt_responses
 
+    def _submit_published_checkpoints(self, *, closing=False):
+        if not self._checkpoint_publications:
+            return
+        remaining = []
+        for waiting, writes in self._checkpoint_publications:
+            if waiting and not closing:
+                remaining.append((waiting, writes))
+            else:
+                submit_checkpoint_writes(writes)
+        self._checkpoint_publications = remaining
+
     def _decode_step(self) -> List[GenerationBatch.Response]:
         generation_responses = []
         if len(self._generation_batch) > 0:
             generation_responses = self._generation_batch.next()
+            for waiting, _ in self._checkpoint_publications:
+                waiting.difference_update(r.uid for r in generation_responses)
             self._gen_tokens_counter += len(generation_responses)
             self._steps_counter += 1
             if (
@@ -4091,8 +4169,12 @@ class BatchGenerator:
 
         return prompt_responses
 
-    def _run_step(self, step, **kwargs):
+    def _run_step(self, step, *, published=True, **kwargs):
         with mx.stream(self._stream):
+            # A public step returns its tokens before the next call. The
+            # internal prefill half of next() is still before that return.
+            if published:
+                self._submit_published_checkpoints()
             try:
                 responses = step(**kwargs)
             finally:
@@ -4118,7 +4200,7 @@ class BatchGenerator:
         # Legacy callers must receive a finished peer's tokens before an APC
         # admission failure is reported on a subsequent step.
         progress = self._run_step(
-            self._prefill_step, defer_admission_error=bool(responses)
+            self._prefill_step, published=False, defer_admission_error=bool(responses)
         )
         return progress, responses
 

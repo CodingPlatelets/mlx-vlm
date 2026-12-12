@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ast
 import copy
+import ctypes as ct
 import importlib
 import logging
 import os
 import pkgutil
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +40,7 @@ from mlx_vlm.apc import snapshot_prompt_cache_row as snapshot_row
 from mlx_vlm.apc_adapters import cache_memory_components
 from mlx_vlm.apc_adapters import cache_memory_components as memory_components
 from mlx_vlm.apc_adapters import clone_cache_entry
+from mlx_vlm.apc_coordinator import defer_checkpoint_writes, submit_checkpoint_writes
 from mlx_vlm.generate import generate_step, maybe_quantize_kv_cache
 from mlx_vlm.generate.ar import (
     BatchGenerator,
@@ -1762,6 +1765,110 @@ def coordinate(manager, caches):
     return manager.coordinator(cache_model(caches))
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin host VM counters")
+def test_apc_mach_free_ram_matches_vm_stat(monkeypatch):
+    monkeypatch.setattr(P, "psutil", None)
+    report = subprocess.check_output(["vm_stat"], text=True)
+    page = int(re.search(r"page size of (\d+) bytes", report)[1])
+    expected = page * sum(
+        int(re.search(rf"Pages {name}:\s+(\d+)", report)[1])
+        for name in ("free", "inactive")
+    )
+    with patch.object(subprocess, "check_output") as fallback:
+        actual = P._free_ram_bytes()
+        fallback.assert_not_called()
+    # The two samples straddle a process exit and concurrent allocations.
+    assert actual > 0 and actual % page == 0
+    assert actual == pytest.approx(expected, abs=128 << 20)
+
+
+def test_apc_ram_probe_preference_and_fallback(monkeypatch):
+    monkeypatch.setattr(P, "psutil", NS(virtual_memory=lambda: NS(available=123)))
+    monkeypatch.setattr(P, "sys", NS(platform="darwin"))
+    mach = Mock(side_effect=OSError("no host port"))
+    monkeypatch.setattr(P, "_mach_vm_reader", mach)
+    report = b"(page size of 4096 bytes)\nPages free: 2.\nPages inactive: 5.\n"
+    with patch.object(subprocess, "check_output", return_value=report) as fallback:
+        assert P._free_ram_bytes() == 123
+        mach.assert_not_called()
+        monkeypatch.setattr(P, "psutil", None)
+        assert P._free_ram_bytes() == 7 * 4096
+        mach.assert_called_once()
+        fallback.assert_called_once()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin Mach port references")
+def test_apc_mach_balances_failed_and_concurrent_reads():
+    lib = ct.CDLL("/usr/lib/libSystem.B.dylib")
+    word = ct.c_uint32
+    task = word.in_dll(lib, "mach_task_self_").value
+    lib.mach_host_self.restype = word
+    lib.mach_port_get_refs.argtypes = [word, word, word, ct.POINTER(word)]
+    lib.mach_port_deallocate.argtypes = [word, word]
+    page_size = os.sysconf("SC_PAGE_SIZE")
+
+    def send_refs(port):
+        count = word()
+        # MACH_PORT_RIGHT_SEND is 0 in mach/port.h.
+        assert lib.mach_port_get_refs(task, port, 0, ct.byref(count)) == 0
+        return count.value
+
+    def refs():
+        return send_refs(host), send_refs(task)
+
+    P._mach_vm_reader.cache_clear()
+    # Keep one test-owned host right alive so its name stays valid for sampling.
+    host = lib.mach_host_self()
+    try:
+        baseline = refs()
+        with patch.object(os, "sysconf", side_effect=OSError("no page size")):
+            for _ in range(8):
+                with pytest.raises(OSError):
+                    P._mach_vm_reader()
+        assert refs() == baseline
+
+        barrier = threading.Barrier(6)
+
+        def cold_read(_):
+            return P._mach_vm_reader()()
+
+        def concurrent_setup(_):
+            barrier.wait(timeout=5)
+            return page_size
+
+        with patch.object(os, "sysconf", side_effect=concurrent_setup):
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                assert all(value > 0 for value in pool.map(cold_read, range(6)))
+        assert refs() == baseline
+
+        read = P._mach_vm_reader()
+        for _ in range(25_000):
+            assert read() > 0
+        assert refs() == baseline
+
+        def underflow(port, flavor, stats, count):
+            assert (port, flavor, len(stats)) == (host, 4, 24)
+            stats[0], stats[2], stats[23] = 1, 2, 5
+            return 0
+
+        # Inject only the VM result. Acquisition and release still use Mach.
+        P._mach_vm_reader.cache_clear()
+        with patch.object(ct, "CDLL", return_value=lib), patch.object(
+            lib, "host_statistics64", side_effect=underflow
+        ) as query:
+            read = P._mach_vm_reader()
+            assert read() == 2 * page_size
+            assert refs() == baseline
+            query.side_effect = [1, OSError("query failed")]
+            for _ in range(2):
+                with pytest.raises(OSError):
+                    read()
+                assert refs() == baseline
+    finally:
+        P._mach_vm_reader.cache_clear()
+        assert lib.mach_port_deallocate(task, host) == 0
+
+
 @pytest.fixture
 def managers(tmp_path, monkeypatch):
     """Own writers and readers, including reopened namespaces and memory budgets."""
@@ -3070,6 +3177,33 @@ def test_accounting_and_eviction(memory_manager, monkeypatch):
         assert manager.resident_bytes() == 0 and not manager._make_room()
 
 
+@parametrize(
+    "resident,headrooms,retain,clears,admitted",
+    [
+        (False, [1024], 0, 0, True),
+        (False, [0], 0, 0, False),
+        (True, [0, 1024], 0, 0, True),
+        (True, [0, 128], 512, 0, False),
+        (True, [0, 0, 1024], 0, 1, True),
+    ],
+)
+def test_apc_headroom_rechecked_only_after_reclaim(
+    memory_manager, monkeypatch, resident, headrooms, retain, clears, admitted
+):
+    manager = memory_manager()
+    if resident:
+        assert manager.store_exact_cache(list(range(16)), [allocated(16)])
+    manager._prefill_reserve_bytes = 128
+    probe = Mock(side_effect=headrooms)
+    monkeypatch.setattr(manager, "_memory_headroom", probe)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 1024)
+    with patch.object(mx, "clear_cache") as clear:
+        assert manager._make_room(retain, retain_bytes=retain) is admitted
+    assert probe.call_count == len(headrooms)
+    assert clear.call_count == clears
+    assert manager.stats.memory_evictions == int(resident)
+
+
 def test_single_row_checkpoint(managers):
     tokens = list(range(32))
     arrays = C.ArraysCache(1)
@@ -3147,6 +3281,342 @@ def test_prefill_releases_unused_logits_before_checkpoint(
     restored, count = manager.lookup_exact_cache(tokens)
     assert count == 32
     assert mx.all(restored[0][0] == -mx.arange(128).reshape(1, 1, -1)).item()
+
+
+def test_apc_checkpoint_handoff_after_first_token(managers, monkeypatch):
+    from mlx_vlm.tests.test_generate import MockProcessor
+
+    manager = managers("disk", budget=1 << 20, checkpoint_interval_tokens=0)
+    cache = C.ArraysCache(1)
+    cache[0] = mx.zeros((1, 1), dtype=mx.int32)
+    tokens = list(range(43_984))
+    forward_lengths = []
+
+    class CountingModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = NS(embed_tokens=lambda ids: mx.zeros((*ids.shape, 1)))
+
+        def make_cache(self):
+            return [cache]
+
+        def __call__(self, inputs, cache, **kwargs):
+            forward_lengths.append(inputs.shape[1])
+            cache[0][0] = cache[0][0] + inputs.shape[1]
+            return LanguageModelOutput(logits=mx.zeros((1, 1, 4)))
+
+    batch = prompt_batch(CountingModel(), manager, [tokens], [0], [cache], step=4096)
+    producer = threading.get_ident()
+    started, release = threading.Event(), threading.Event()
+    write = manager.disk._write_exact_cache_snapshot
+    events = []
+
+    def delayed_write(path, snapshot):
+        events.append(("writer", threading.get_ident()))
+        started.set()
+        assert release.wait(10)
+        return write(path, snapshot)
+
+    monkeypatch.setattr(manager.disk, "_write_exact_cache_snapshot", delayed_write)
+    evaluate = mx.eval
+    with patch.object(mx, "eval", wraps=evaluate) as sync, patch.object(
+        mx, "async_eval", wraps=mx.async_eval
+    ) as submit:
+        while batch.needs_processing():
+            assert batch.prompt_step() > 0
+        assert forward_lengths == [4096] * 10 + [3023]
+        sync.assert_not_called()
+        (entry,) = manager._exact_cache.values()
+        detached = entry.prompt_cache[0][0]
+        assert any(call.args[0][0] is detached for call in submit.call_args_list)
+        assert manager.disk.pending_bytes == 0 and not started.is_set()
+
+    def trace_eval(*args, **kwargs):
+        result = evaluate(*args, **kwargs)
+        if isinstance(args[0], list) and args[0][0] is detached:
+            events.append(("ready", threading.get_ident()))
+        elif isinstance(args[0], mx.array) and args[0].size == 1:
+            events.append(("token", threading.get_ident()))
+        return result
+
+    engine = BatchGenerator(
+        batch.model, MockProcessor(), apc_manager=manager, manage_wired_limit=False
+    )
+    engine._prompt_batch = batch
+    try:
+        with patch.object(mx, "eval", side_effect=trace_eval):
+            engine.prefill_step()
+        assert forward_lengths[-1] == 1 and cache[0].item() == 43_984
+        assert not started.is_set()
+        assert engine.decode_step()[0].token == 0
+        assert not started.is_set()
+        with patch.object(mx, "eval", side_effect=trace_eval):
+            engine.prefill_step()
+        assert started.wait(5)
+        assert events[:2] == [("token", producer), ("ready", producer)]
+        assert events[2][0] == "writer" and events[2][1] != producer
+        assert not manager._deferred_writes
+        # The next request must not wait for an in-flight resident write.
+        with patch.object(manager.disk, "flush", side_effect=AssertionError):
+            assert manager.prepare_prefill(0)
+            restored, count = manager.lookup_exact_cache(tokens)
+        assert count == 43_983 and manager.stats.disk_hits == 0
+        assert restored[0][0].item() == count
+    finally:
+        release.set()
+        engine.close()
+        manager.disk.flush()
+    manager.clear()
+    restored, count = manager.lookup_exact_cache(tokens)
+    assert count == 43_983 and restored[0][0].item() == count
+    assert manager.stats.disk_hits == 1
+
+
+@parametrize(
+    "path", ["stream", "stream-close", "mtp", "phased", "combined", "batch-mtp"]
+)
+def test_apc_backpressure_waits_for_first_publication(managers, monkeypatch, path):
+    from mlx_vlm.generate.ar import generate_step
+    from mlx_vlm.tests.test_generate import MockProcessor
+
+    manager = managers("disk", budget=1 << 20, checkpoint_interval_tokens=0)
+    disk = manager.disk
+    blocked, release = threading.Event(), threading.Event()
+    write = disk._write_exact_cache_snapshot
+    writes = []
+    tokens = list(range(17))
+    cache = C.ArraysCache(1)
+    cache[0] = mx.zeros((1, 128))
+
+    class Model(nn.Module):
+        def make_cache(self):
+            return [cache]
+
+        def chunked_prefill_policy(self, **kwargs):
+            return True
+
+        def __call__(self, inputs, cache, **kwargs):
+            cache[0][0] = cache[0][0] + inputs.shape[1]
+            return LanguageModelOutput(
+                logits=mx.zeros((1, 1, 4)), hidden_states=[mx.zeros((1, 1, 4))]
+            )
+
+    def hold_writer(filename, snapshot):
+        if snapshot.token_ids[0] == 99:
+            blocked.set()
+            assert release.wait(10)
+        else:
+            writes.append(threading.get_ident())
+        return write(filename, snapshot)
+
+    monkeypatch.setattr(disk, "_write_exact_cache_snapshot", hold_writer)
+    lm = Model()
+    ids = mx.array([tokens])
+    embeds = mx.zeros((1, 17, 1))
+    drafter = NS(config=NS(block_size=4), release_request_cache=Mock())
+    draft = dict(draft_model=drafter, draft_kind="mtp") if "mtp" in path else {}
+    gen = None
+    try:
+        assert manager.store_exact_cache([99] * 16, [allocated(16)])
+        assert blocked.wait(5) and disk.pending_bytes == 512
+        # The writer owns the real disk lock. Even after release, the new
+        # retained 512-byte checkpoint cannot fit and must run on the caller.
+        disk.queue_max_bytes = 0 if path in ("combined", "stream") else 511
+        if path in ("stream", "stream-close", "mtp"):
+            coordinator = manager.coordinator(lm)
+            model = NS(
+                language_model=lm,
+                get_input_embeddings=lambda *a, **kw: InputEmbeddingsFeatures(
+                    inputs_embeds=embeds
+                ),
+            )
+            gen = generate_step(
+                ids, model, None, None, max_tokens=1, temperature=0,
+                prompt_cache=[cache], prefill_step_size=16,
+                prompt_cache_checkpoint_len=16, apc_prefill=coordinator,
+                prompt_cache_checkpoint=lambda n, row: coordinator.store_checkpoint(
+                    tokens[:n], row
+                ),
+                **draft,
+            )
+            assert next(gen)[0] == 0
+        else:
+            gen = BatchGenerator(
+                lm, MockProcessor(), apc_manager=manager, prefill_step_size=16,
+                manage_wired_limit=False, compute_logprobs=False, **draft,
+            )
+            gen.insert(
+                [tokens], max_tokens=1,
+                prompt_kwargs=[{"inputs_embeds": embeds, "_apc_semantic_hash": 0}],
+            )
+            while gen.has_pending_prompts:
+                gen.prefill_step()
+            replies = gen.next()[1] if path == "combined" else gen.decode_step()
+            assert replies[0].token == 0
+        assert not writes and disk.pending_bytes == 512
+        assert manager.has_exact_cache(tokens[:-1])
+        release.set()
+        if path == "stream":
+            assert next(gen, None) is None
+        elif path == "phased":
+            gen.prefill_step()
+        elif path == "combined":
+            gen.next()
+        else:
+            gen.close()
+        assert writes == [threading.get_ident()]
+        if path == "mtp":
+            drafter.release_request_cache.assert_called_once()
+    finally:
+        release.set()
+        if gen is not None:
+            gen.close()
+        disk.flush()
+    assert manager.stats.disk_writes == 2 and not manager._deferred_writes
+
+
+@parametrize("pressure", [False, True])
+def test_apc_deferred_lru_accounts_for_detached_rows(managers, pressure):
+    manager = managers("disk", budget=2048, _exact_cache_max=1)
+    pending = []
+    with defer_checkpoint_writes(pending):
+        for i in (1, 2):
+            assert manager.store_exact_cache([i] * 16, [allocated(16, i)])
+    assert len(manager._exact_cache) == 1
+    assert manager.resident_bytes() == 1024
+    assert manager.disk.pending_bytes == manager.disk.num_exact_indexed == 0
+    if pressure:
+        manager.memory_max_bytes = 512
+        assert manager._make_room()
+        assert manager.resident_bytes() == 512
+        assert manager.disk.num_exact_indexed == 1
+    submit_checkpoint_writes(pending)
+    manager.disk.flush()
+    assert manager.disk.num_exact_indexed == manager.stats.disk_writes == 2
+    assert manager.resident_bytes() == 512
+
+
+@parametrize("action", ["pressure", "close"])
+def test_apc_foreign_thread_cancels_deferred_handoff(managers, action):
+    manager = managers("disk", budget=4096)
+    pending = []
+    with defer_checkpoint_writes(pending):
+        assert manager.store_exact_cache(list(range(16)), [allocated(16)])
+    (write,) = manager._deferred_writes.values()
+    assert write.producer.ident == threading.get_ident()
+    with patch.object(mx, "eval", wraps=mx.eval) as evaluate:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if action == "pressure":
+                manager.memory_max_bytes = 0
+                assert pool.submit(manager._make_room).result(timeout=5)
+                assert manager.resident_bytes() == 0
+            else:
+                pool.submit(manager.close).result(timeout=5)
+        submit_checkpoint_writes(pending)
+        evaluate.assert_not_called()
+    assert not manager._deferred_writes
+    assert write.entry is None and not write.targets
+    assert manager.disk.pending_bytes == manager.disk.num_exact_indexed == 0
+
+
+def test_apc_close_during_producer_eval_does_not_strand_a_write(managers):
+    manager = managers("disk", budget=4096)
+    pending = []
+    with defer_checkpoint_writes(pending):
+        assert manager.store_exact_cache(list(range(16)), [allocated(16)])
+    evaluate = mx.eval
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def close_then_eval(targets):
+            pool.submit(manager.close).result(timeout=5)
+            evaluate(targets)
+
+        with patch.object(mx, "eval", side_effect=close_then_eval) as wait:
+            submit_checkpoint_writes(pending)
+            wait.assert_called_once()
+    assert not manager.disk._in_flight
+    assert manager.disk.pending_bytes == manager.disk._q.unfinished_tasks == 0
+
+
+@parametrize("resume", [False, True])
+def test_apc_suspended_first_token_releases_publication(managers, resume):
+    from mlx_vlm.tests.test_generate import MockProcessor
+
+    manager = managers("disk", budget=1 << 26, checkpoint_interval_tokens=0)
+    lm = language_model("qwen3_5")
+    engine = BatchGenerator(
+        lm, MockProcessor(), apc_manager=manager, manage_wired_limit=False,
+        prefill_step_size=64, prefill_batch_size=2, completion_batch_size=2,
+    )
+    prompts = [list(range(1, 18)), list(range(2, 19))]
+    try:
+        first, peer = engine.insert(
+            prompts, max_tokens=1,
+            prompt_kwargs=[
+                {"inputs_embeds": embeddings(lm, mx.array([ids]))} for ids in prompts
+            ],
+        )
+        while engine.has_pending_prompts:
+            engine.prefill_step()
+        checkpoint = engine.suspend(first)
+        assert [r.uid for r in engine.decode_step()] == [peer]
+        engine.prefill_step()
+        assert not manager.disk.num_exact_indexed and manager._deferred_writes
+        if resume:
+            engine.resume(checkpoint)
+            assert [r.uid for r in engine.decode_step()] == [first]
+            assert not manager.disk.num_exact_indexed
+        else:
+            engine.discard(checkpoint)
+        engine.prefill_step()
+        manager.disk.flush()
+        assert not engine._checkpoint_publications and not manager._deferred_writes
+        assert manager.disk.num_exact_indexed == 2
+    finally:
+        engine.close()
+
+
+def test_apc_failed_deferred_copy_invalidates_only_its_entry(managers):
+    manager = managers("disk", budget=4096, _exact_cache_max=2)
+    pending = []
+    with defer_checkpoint_writes(pending):
+        assert manager.store_exact_cache([1] * 16, [allocated(16)])
+    assert manager.store_exact_cache([2] * 16, [allocated(16)])
+    manager.disk.flush()
+    with patch.object(mx, "eval", side_effect=RuntimeError("copy failed")):
+        submit_checkpoint_writes(pending)
+    assert not manager.has_exact_cache([1] * 16)
+    assert manager.has_exact_cache([2] * 16)
+    assert manager.stats.disk_write_failures == 1
+    assert not manager._deferred_writes
+
+
+@parametrize("action", ["clear", "close", "replace", "cancel", "spill"])
+def test_apc_deferred_write_lifetime(managers, action):
+    manager = managers("disk", budget=0 if action == "spill" else 4096)
+    tokens = list(range(16))
+    pending = []
+    with defer_checkpoint_writes(pending):
+        assert manager.store_exact_cache(tokens, [allocated(16, 1)])
+    if action == "spill":
+        assert not pending and manager.disk.num_exact_indexed == 1
+        assert manager.resident_bytes() == 0
+        return
+    assert manager.disk.num_exact_indexed == 0 and len(pending) == 1
+    if action == "cancel":
+        pending.clear()
+    elif action == "replace":
+        assert manager.store_exact_cache(tokens, [allocated(16, 2)])
+        manager.disk.flush()
+    else:
+        getattr(manager, action)()
+    submit_checkpoint_writes(pending)
+    assert not manager._deferred_writes
+    assert manager.disk.pending_bytes == 0
+    assert manager.disk.num_exact_indexed == int(action in ("close", "replace"))
+    if action == "replace":
+        manager.clear()
+        restored, count = manager.lookup_exact_cache(tokens + [99])
+        assert count == 16 and mx.all(restored[0].state[0] == 2).item()
 
 
 def test_generation_stream_spill(managers, monkeypatch):
@@ -3529,10 +3999,14 @@ def prompt_batch(
 def finish_batch(batch, sample=None):
     while batch.needs_processing():
         assert batch.prompt_step() > 0
-    batch.generate(
+    generation = batch.generate(
         sample or (lambda lp: mx.argmax(lp, axis=-1)),
-        [lambda _: False] * len(batch.uids),
+        lambda _: False,
     )
+    if batch._apc_manager.disk is not None:
+        # Direct callers publish the sampled token, then run the final step.
+        assert generation.next()
+        assert generation.next() == []
 
 
 def embeddings(lm, tokens):

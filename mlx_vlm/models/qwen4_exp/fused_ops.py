@@ -304,12 +304,18 @@ def inject(branch, hyper_input, injection_weights):
     return hyper_input + injection.reshape(hyper_input.shape)
 
 
+_HC_MATERIALIZED_NORM_TOKENS = 4
+
+
 def _hc_defer_norm(hidden, width):
     return (
         hidden.ndim == 3
         and hidden.shape[-1] == 8192
         and width == 2048
         and hidden.dtype in (mx.bfloat16, mx.float16)
+        # Decode projections can reuse the rounded norm from the residual
+        # kernel across all output tiles, including in batched verification.
+        and hidden.shape[1] > _HC_MATERIALIZED_NORM_TOKENS
         and (hidden.shape[1] <= 32 or _hc_nax_available())
     )
 
@@ -1047,7 +1053,10 @@ def _fused_hc_projections(module, hidden, normed, *, verify):
         return _hc_prefill_up(down, up.weight, normed, inject_gate=inject_gate)
     if normed is None:
         if norm.group_size == 2048:
-            normed = _metal_rms(hidden, norm.weight, norm.eps, 2048, stats=True)
+            normed = _metal_rms(
+                hidden, norm.weight, norm.eps, 2048,
+                stats=hidden.shape[1] > _HC_MATERIALIZED_NORM_TOKENS,
+            )
         else:
             normed = norm(hidden)
     stats = normed.shape != hidden.shape

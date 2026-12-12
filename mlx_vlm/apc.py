@@ -50,10 +50,13 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -65,11 +68,16 @@ from .apc_adapters import (
     build_prefix_cache_plan_from_caches,
     reserve_checkpoint_capacity,
 )
-from .apc_coordinator import APCCoordinator, PrefillMemoryPlan
+from .apc_coordinator import APCCoordinator, PrefillMemoryPlan, _checkpoint_writes
 from .apc_storage import APCNode, ComponentId, StateHandle
 from .kv_quant import from_config as kv_quant_from_config
 from .kv_quant import kv_quant_fingerprint
 from .models.cache import cache_nbytes as _cache_nbytes
+
+try:
+    import psutil
+except (ImportError, OSError):
+    psutil = None
 
 logger = logging.getLogger("mlx_vlm.apc")
 
@@ -356,8 +364,10 @@ def _clone_prompt_cache_for_apc(
     *,
     min_capacity_tokens: Optional[int] = None,
     synchronous: bool = False,
+    disk_targets: Optional[List[mx.array]] = None,
 ) -> Optional[List[Any]]:
-    eval_targets: List[mx.array] = []
+    # Include all adapter payload leaves, even those outside cache.state.
+    eval_targets = [] if disk_targets is None else disk_targets
     out: List[Any] = []
     for c in prompt_cache:
         copied = _clone_cache_entry_for_apc(
@@ -649,6 +659,22 @@ class APCExactCacheEntry:
     token_ids: Tuple[int, ...]
     extra_hash: int
     prompt_cache: List[Any]
+
+
+@dataclass
+class _DeferredExactWrite:
+    """Owned by one prompt, including when the entry falls out of the LRU."""
+
+    entry: Optional[APCExactCacheEntry]
+    targets: List[mx.array]
+    # Keep the Thread as well as its ident: the OS can recycle a departed
+    # producer's numeric ID before a delayed handoff runs.
+    producer: threading.Thread = field(default_factory=threading.current_thread)
+
+    def take(self):
+        entry, targets = self.entry, self.targets
+        self.entry, self.targets = None, []
+        return entry, targets
 
 
 @dataclass(frozen=True)
@@ -1108,21 +1134,68 @@ def _read_safetensors_axis0_slice(
     return _mlx_array_from_safetensors_bytes(memoryview(raw), sliced_entry)
 
 
+@lru_cache(maxsize=1)
+def _mach_vm_reader():
+    """Cache only the bindings. Each read owns one short-lived send right."""
+    import ctypes as ct
+
+    lib = ct.CDLL("/usr/lib/libSystem.B.dylib")
+    word = ct.c_uint32
+    host_self = lib.mach_host_self
+    host_self.argtypes = []
+    host_self.restype = word
+    # Borrow the SDK macro's global. The exported trap acquires a send right.
+    task = ct.c_uint32.in_dll(lib, "mach_task_self_").value
+    deallocate = lib.mach_port_deallocate
+    deallocate.argtypes = [word, word]
+    deallocate.restype = ct.c_int
+    query = lib.host_statistics64
+    query.argtypes = [word, ct.c_int, ct.POINTER(word), ct.POINTER(word)]
+    query.restype = ct.c_int
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    # mach/host_info.h: HOST_VM_INFO64_REV0_COUNT is the 24 natural_t
+    # words preceding vm_statistics64.decompressions on all Darwin targets.
+    host_vm_info64 = 4
+    stats_type = word * 24
+
+    def read():
+        stats = stats_type()
+        count = word(len(stats))
+        host = host_self()
+        if not host:
+            raise OSError("mach_host_self failed")
+        try:
+            status = query(host, host_vm_info64, stats, ct.byref(count))
+        finally:
+            deallocate(task, host)
+        if status or count.value < len(stats):
+            raise OSError("host_statistics64(HOST_VM_INFO64) failed")
+        # vm_stat separates speculative_count from Mach's free_count.
+        free, inactive, speculative = stats[0], stats[2], stats[23]
+        return (max(0, free - speculative) + inactive) * page_size
+
+    return read
+
+
 def _free_ram_bytes() -> Optional[int]:
     """Best-effort reading of currently-available system RAM. Returns
     ``None`` when we can't tell, in which case the caller should treat the
     answer as "don't know — proceed".
 
-    Uses ``psutil`` when available; falls back to ``vm_stat`` on macOS.
+    Prefer psutil, then Darwin's Mach counters, with vm_stat as a last resort.
     Never raises.
     """
+    if psutil is not None:
+        try:
+            return int(psutil.virtual_memory().available)
+        except Exception:
+            pass
+    if sys.platform != "darwin":
+        return None
     try:
-        import psutil  # type: ignore
-
-        return int(psutil.virtual_memory().available)
+        return _mach_vm_reader()()
     except Exception:
         pass
-    # macOS fallback: parse vm_stat. Cheap; runs in <2ms typically.
     try:
         import subprocess
 
@@ -1207,6 +1280,7 @@ class DiskBlockStore:
         )
         self._pending_bytes = 0
         self._pending_lock = threading.Lock()
+        self._closed = False
         self._write_lock = threading.Lock()
         self._write_success_callback: Optional[Callable[[int], None]] = None
         self._write_failure_callback: Optional[Callable[[int], None]] = None
@@ -2651,18 +2725,24 @@ class DiskBlockStore:
             else _cache_nbytes(payload.layer_keys + payload.layer_values)
         )
         with self._pending_lock:
-            queued = (
-                not synchronous and self._pending_bytes + size <= self.queue_max_bytes
-            )
-            if queued:
-                self._pending_bytes += size
-        if queued:
-            try:
-                self._q.put_nowait((shard_id, list(block_hashes), payload, ev, size))
-                return True
-            except queue.Full:
-                with self._pending_lock:
-                    self._pending_bytes -= size
+            # A producer can finish evaluating its detached copy while a
+            # foreign close retires the writer. Never queue behind its sentinel.
+            closed = self._closed
+            if (
+                not closed
+                and not synchronous
+                and self._pending_bytes + size <= self.queue_max_bytes
+            ):
+                try:
+                    self._q.put_nowait((shard_id, list(block_hashes), payload, ev, size))
+                except queue.Full:
+                    pass
+                else:
+                    self._pending_bytes += size
+                    return True
+        if closed:
+            self._finish_write(block_hashes, ev)
+            return False
         # Backpressure: write on the producer before it can start another
         # prefill. A large payload must not sit in an unbounded tensor queue.
         try:
@@ -2689,6 +2769,10 @@ class DiskBlockStore:
     def pending_bytes(self) -> int:
         with self._pending_lock:
             return self._pending_bytes
+
+    def has_nonresident_writes(self, resident_exact) -> bool:
+        with self._in_flight_lock:
+            return any(key not in resident_exact for key in self._in_flight)
 
     def flush(self) -> None:
         """Finish queued writes and release their tensors before admission."""
@@ -3090,8 +3174,12 @@ class DiskBlockStore:
                 self._q.task_done()
 
     def close(self) -> None:
-        for _ in self._workers:
-            self._q.put(None)
+        with self._pending_lock:
+            stop = not self._closed
+            self._closed = True
+        if stop:
+            for _ in self._workers:
+                self._q.put(None)
         for t in self._workers:
             t.join()
         with self._header_cache_lock:
@@ -3118,6 +3206,11 @@ class APCManager:
             self._free_push(b)
         self.hash_table: dict[int, APCBlock] = {}
         self._exact_cache: "OrderedDict[int, APCExactCacheEntry]" = OrderedDict()
+        # Track bytes held by a prompt without extending its lifetime if it
+        # is cancelled or fails before the final prefill step.
+        self._deferred_writes: weakref.WeakValueDictionary[int, _DeferredExactWrite] = (
+            weakref.WeakValueDictionary()
+        )
         self.stats = APCStats()
         self.lock = threading.RLock()
         self.disk = disk
@@ -3302,14 +3395,54 @@ class APCManager:
             for b in blocks:
                 self._release_one(b)
 
-    def _resident_bytes_locked(self) -> int:
-        return sum(b.resident_bytes() for b in self.pool) + sum(
+    def _exact_bytes_locked(self) -> int:
+        return sum(
             _cache_nbytes(entry.prompt_cache) for entry in self._exact_cache.values()
+        ) + sum(
+            _cache_nbytes(write.entry.prompt_cache)
+            for key, write in self._deferred_writes.items()
+            if self._exact_cache.get(key) is not write.entry
         )
+
+    def _resident_bytes_locked(self) -> int:
+        return sum(b.resident_bytes() for b in self.pool) + self._exact_bytes_locked()
 
     def resident_bytes(self) -> int:
         with self.lock:
             return self._resident_bytes_locked()
+
+    def _submit_exact_write(
+        self, key: int, write: _DeferredExactWrite, *, synchronous: bool = False
+    ) -> None:
+        with self.lock:
+            if self._deferred_writes.get(key) is not write:
+                return
+            del self._deferred_writes[key]
+            entry, targets = write.take()
+            # A foreign eviction or shutdown may retire this optional write,
+            # but must never wait on another producer's MLX stream.
+            if write.producer is not threading.current_thread():
+                return
+        try:
+            if targets:
+                mx.eval(targets)
+        except Exception as e:
+            with self.lock:
+                if self._exact_cache.get(key) is entry:
+                    del self._exact_cache[key]
+                self.stats.disk_write_failures += 1
+            logger.warning("APC deferred checkpoint evaluation failed: %s", e)
+            return
+        try:
+            self.disk.save_exact_cache(
+                key,
+                entry.token_ids,
+                entry.extra_hash,
+                entry.prompt_cache,
+                synchronous=synchronous,
+            )
+        except Exception as e:
+            logger.warning("APC exact disk save scheduling failed: %s", e)
 
     def _memory_headroom(self) -> int:
         limits = []
@@ -3330,22 +3463,40 @@ class APCManager:
             if retain_bytes
             else max(self._prefill_reserve_bytes, allocation_bytes)
         )
+        headroom = self._memory_headroom()
+        if headroom < required and self.disk is not None and self.disk.pending_bytes:
+            # Drop writer references before evicting on pressure. Never wait
+            # on the queue under the manager lock used by writer callbacks.
+            self.disk.flush()
+            headroom = self._memory_headroom()
+        spills = []
         with self.lock:
             resident = self._resident_bytes_locked()
             target = max(
                 0,
                 min(
                     self.memory_max_bytes - retain_bytes,
-                    resident + self._memory_headroom() - required,
+                    resident + headroom - required,
                 ),
             )
             evicted = 0
+            # Count-only LRU eviction need not start a write. Reclaim those
+            # detached snapshots first if we now need their actual bytes.
+            if resident > target:
+                for key, write in self._deferred_writes.items():
+                    if self._exact_cache.get(key) is not write.entry:
+                        spills.append((key, write))
+                        resident -= _cache_nbytes(write.entry.prompt_cache)
+                        if resident <= target:
+                            break
             while resident > target:
                 if self._exact_cache:
-                    resident -= _cache_nbytes(
-                        self._exact_cache[next(iter(self._exact_cache))].prompt_cache
-                    )
-                    self._exact_cache.popitem(last=False)
+                    key, entry = self._exact_cache.popitem(last=False)
+                    resident -= _cache_nbytes(entry.prompt_cache)
+                    write = self._deferred_writes.get(key)
+                    if write is not None and write.entry is entry:
+                        spills.append((key, write))
+                    del entry
                 else:
                     block = self._free_head
                     while block is not None and block.block_hash is None:
@@ -3362,17 +3513,27 @@ class APCManager:
                 self.stats.evictions += 1
                 self.stats.memory_evictions += 1
                 evicted += 1
-        if evicted or self._memory_headroom() < required:
-            mx.clear_cache()
-        return (
-            resident + retain_bytes <= self.memory_max_bytes
-            and self._memory_headroom() >= required
-        )
+        for key, write in spills:
+            self._submit_exact_write(key, write, synchronous=True)
+        if evicted or spills:
+            headroom = self._memory_headroom()
+            # Retention is optional. Do not discard the Metal scratch pool
+            # just because another copy of the checkpoint would not fit.
+            execution = required - allocation_bytes if retain_bytes else required
+            if headroom < execution and mx.get_cache_memory() > 0:
+                mx.clear_cache()
+                headroom = self._memory_headroom()
+        return resident + retain_bytes <= self.memory_max_bytes and headroom >= required
 
     def prepare_prefill(self, reserve_bytes: int) -> bool:
         """Enforce the coordinator's byte budget before new allocations."""
         if self.disk is not None:
-            self.disk.flush()
+            # An exact RAM hit can proceed while the same tensors are being
+            # saved. Disk-only and block writes must be visible before lookup.
+            with self.lock:
+                drain = self.disk.has_nonresident_writes(self._exact_cache)
+            if drain:
+                self.disk.flush()
         self._prefill_reserve_bytes = max(0, int(reserve_bytes))
         return self._make_room()
 
@@ -3626,7 +3787,8 @@ class APCManager:
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             prompt_cache, len(token_tuple), live_bytes=size
         )
-        if self.disk is not None:
+        writes = _checkpoint_writes.get() if self.disk is not None else None
+        if self.disk is not None and writes is None:
             self.disk.flush()
         retain = (
             self._exact_cache_max > 0
@@ -3652,11 +3814,13 @@ class APCManager:
                 with self.lock:
                     self.stats.exact_stores += 1
             return stored
-        copied = (
-            _clone_prompt_cache_for_apc(prompt_cache, synchronous=True)
-            if self.disk is not None
-            else _clone_prompt_cache_for_apc(prompt_cache)
-        )
+        disk_targets = [] if writes is not None else None
+        if self.disk is None:
+            copied = _clone_prompt_cache_for_apc(prompt_cache)
+        else:
+            copied = _clone_prompt_cache_for_apc(
+                prompt_cache, synchronous=writes is None, disk_targets=disk_targets
+            )
         if copied is None:
             types = [type(c).__name__ for c in prompt_cache]
             logger.warning(
@@ -3676,11 +3840,19 @@ class APCManager:
         stored = False
         with self.lock:
             if self._exact_cache_max > 0:
-                self._exact_cache[key] = APCExactCacheEntry(
+                entry = APCExactCacheEntry(
                     token_ids=token_tuple,
                     extra_hash=int(extra_hash),
                     prompt_cache=copied,
                 )
+                previous = self._deferred_writes.pop(key, None)
+                if previous is not None:
+                    previous.take()
+                self._exact_cache[key] = entry
+                if writes is not None:
+                    write = _DeferredExactWrite(entry, disk_targets)
+                    self._deferred_writes[key] = write
+                    writes.append(partial(self._submit_exact_write, key, write))
                 self._exact_cache.move_to_end(key)
                 while len(self._exact_cache) > self._exact_cache_max:
                     self._exact_cache.popitem(last=False)
@@ -3693,7 +3865,7 @@ class APCManager:
                 token_len=len(token_tuple),
                 layers=len(copied),
             )
-        if self.disk is not None:
+        if self.disk is not None and writes is None:
             try:
                 self.disk.save_exact_cache(key, token_tuple, extra_hash, copied)
                 stored = True
@@ -4009,10 +4181,7 @@ class APCManager:
             self.stats.pool_used = sum(1 for x in self.pool if x.block_hash is not None)
             snap = self.stats.snapshot(self.num_blocks, self.block_size)
             snap["resident_bytes"] = self._resident_bytes_locked()
-            snap["exact_resident_bytes"] = sum(
-                _cache_nbytes(entry.prompt_cache)
-                for entry in self._exact_cache.values()
-            )
+            snap["exact_resident_bytes"] = self._exact_bytes_locked()
             snap["memory_max_bytes"] = self.memory_max_bytes
             snap["prefill_reserve_bytes"] = self._prefill_reserve_bytes
             if self.disk is not None:
@@ -4051,11 +4220,18 @@ class APCManager:
                     b.discard_payload()
                     self._free_push(b)
             self._exact_cache.clear()
+            for write in self._deferred_writes.values():
+                write.take()
+            self._deferred_writes.clear()
             self.stats = APCStats()
 
     def close(self) -> None:
         """Best-effort shutdown: close the disk writer thread."""
         if self.disk is not None:
+            with self.lock:
+                remaining = list(self._deferred_writes.items())
+            for key, write in remaining:
+                self._submit_exact_write(key, write)
             self.disk.close()
             self.disk.set_write_callbacks(None, None)
 
@@ -4630,7 +4806,8 @@ def extract_prompt_cache_from_batch(
         out.append(extracted)
         _collect_mx_arrays(extracted.state, eval_targets)
     if eval_targets:
-        mx.eval(eval_targets)
+        evaluate = mx.eval if _checkpoint_writes.get() is None else mx.async_eval
+        evaluate(eval_targets)
     return out
 
 
